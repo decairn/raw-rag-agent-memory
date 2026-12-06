@@ -1,0 +1,59 @@
+"""Environment-parameterized configuration for raw-rag-agent-memory."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+
+MEMORY_HOME = Path(
+    os.environ.get("LOCAL_MEMORY_HOME", SCRIPTS_DIR.parent)
+).expanduser().resolve()
+
+EXPORT_DIR = Path(
+    os.environ.get("LOCAL_MEMORY_EXPORT_DIR", MEMORY_HOME)
+).expanduser().resolve()
+
+DATA_DIR = Path(
+    os.environ.get("LOCAL_MEMORY_DATA_DIR", MEMORY_HOME / "data")
+).expanduser().resolve()
+
+DB_PATH = Path(
+    os.environ.get("LOCAL_MEMORY_DB_PATH", DATA_DIR / "memory.db")
+).expanduser().resolve()
+
+MODEL_CACHE_DIR = Path(
+    os.environ.get("LOCAL_MEMORY_MODEL_CACHE", DATA_DIR / "models")
+).expanduser().resolve()
+
+DEFAULT_EMBED_MODEL = os.environ.get(
+    "LOCAL_MEMORY_EMBED_MODEL",
+    "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+)
+
+DEFAULT_RERANK_MODEL = os.environ.get(
+    "LOCAL_MEMORY_RERANK_MODEL",
+    "BAAI/bge-reranker-v2-m3-int8",
+)
+
+DEFAULT_RERANK_CANDIDATES = int(
+    os.environ.get("LOCAL_MEMORY_RERANK_CANDIDATES", "36")
+)
+
+# Hot-memory global rules file monitored for the 21 KB pruning guard (default: Antigravity)
+GLOBAL_RULE_PATH = Path(
+    os.environ.get(
+        "LOCAL_MEMORY_GLOBAL_RULE_PATH",
+        Path.home() / ".gemini" / "config" / "GEMINI.md",
+    )
+).expanduser()
+
+RULE_WARN_BYTES = int(os.environ.get("LOCAL_MEMORY_RULE_WARN_BYTES", "21000"))
+RULE_LIMIT_BYTES = int(os.environ.get("LOCAL_MEMORY_RULE_LIMIT_BYTES", "24000"))
+
+CONVERSATIONS_JSON = EXPORT_DIR / "conversations.json"
+CONVERSATIONS_ZIP = EXPORT_DIR / "conversations-000.zip"
+MEMORIES_DIR = EXPORT_DIR / "memories"
+PROJECTS_DIR = EXPORT_DIR / "projects"
+ARTIFACTS_JSON = EXPORT_DIR / "artifacts" / "artifacts.json"

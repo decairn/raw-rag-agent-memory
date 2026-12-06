@@ -1,0 +1,728 @@
+"""Incrementally sync local AI coding-agent conversations (Antigravity primary, plus Claude Code & Codex) into SQLite."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import re
+import sqlite3
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from config import DATA_DIR, DB_PATH, DEFAULT_EMBED_MODEL, MODEL_CACHE_DIR
+from embeddings import EmbeddingEngine
+from ingest import refresh_meta_stats
+from text_utils import chunk_text, tokenize_for_fts
+
+SYNC_STATE_KEY = "local_agents_sync_state"
+USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
+MAX_SINGLE_MSG_INDEX_CHARS = 12_000
+MAX_ARTIFACT_INDEX_CHARS = 30_000
+
+
+def _iso_from_mtime(path: Path) -> str:
+    return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).isoformat()
+
+
+def _stable_uuid(prefix: str, raw_id: str) -> str:
+    if len(raw_id) == 36 and raw_id.count("-") == 4:
+        return raw_id
+    digest = hashlib.sha1(f"{prefix}:{raw_id}".encode("utf-8")).hexdigest()
+    return f"{digest[:8]}-{digest[8:12]}-{digest[12:16]}-{digest[16:20]}-{digest[20:32]}"
+
+
+# ======================================================================
+# Adapter 1: Antigravity (Primary)
+# ======================================================================
+
+
+def _load_antigravity_summaries(agy_dir: Path) -> dict[str, dict[str, Any]]:
+    summaries_db = agy_dir / "conversation_summaries.db"
+    if not summaries_db.exists():
+        return {}
+    try:
+        conn = sqlite3.connect(f"file:{summaries_db}?mode=ro", uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """
+            SELECT conversation_id, title, workspace_uris, project_id,
+                   agent_name, parent_conversation_id, nesting_depth
+            FROM conversation_summaries
+            """
+        ).fetchall()
+        conn.close()
+        return {r["conversation_id"]: dict(r) for r in rows}
+    except sqlite3.Error:
+        return {}
+
+
+def _format_agy_workspace(workspace_uris: str, project_id: str) -> str:
+    if workspace_uris:
+        try:
+            uris = json.loads(workspace_uris)
+            if isinstance(uris, list) and uris:
+                names = []
+                for u in uris:
+                    p = unquote(urlparse(str(u)).path).rstrip("/")
+                    names.append(Path(p).name if p else str(u))
+                return ", ".join(names)
+        except Exception:
+            pass
+    return project_id if (project_id and project_id != "outside-of-project") else "outside-of-project"
+
+
+def _extract_agy_user_text(raw: str) -> str:
+    if not raw:
+        return ""
+    m = USER_REQ_RE.search(raw)
+    if m:
+        return m.group(1).strip()
+    stripped = raw.strip()
+    if stripped.startswith("<SYSTEM_MESSAGE>") or stripped.startswith("The following is a <SYSTEM_MESSAGE>"):
+        return ""
+    return stripped
+
+
+def discover_antigravity_chats(agy_dir: Path | None = None) -> list[dict[str, Any]]:
+    agy_root = agy_dir or (Path.home() / ".gemini" / "antigravity")
+    brain_dir = agy_root / "brain"
+    if not brain_dir.exists():
+        return []
+
+    summaries = _load_antigravity_summaries(agy_root)
+    items: list[dict[str, Any]] = []
+    for conv_dir in sorted(brain_dir.iterdir()):
+        if not conv_dir.is_dir():
+            continue
+        cid = conv_dir.name
+        if len(cid) < 32 or "-" not in cid:
+            continue
+        meta = summaries.get(cid, {})
+        if (
+            int(meta.get("nesting_depth") or 0) > 0
+            or (meta.get("parent_conversation_id") or "").strip()
+            or (meta.get("agent_name") or "").strip()
+        ):
+            continue
+        logs = conv_dir / ".system_generated" / "logs"
+        tpath = logs / "transcript_full.jsonl"
+        if not tpath.exists():
+            tpath = logs / "transcript.jsonl"
+        if not tpath.exists() or tpath.stat().st_size == 0:
+            continue
+        st = tpath.stat()
+        md_sigs = [
+            [md.name, md.stat().st_mtime_ns, md.stat().st_size]
+            for md in sorted(conv_dir.glob("*.md"))
+            if md.is_file()
+        ]
+        ws = _format_agy_workspace(str(meta.get("workspace_uris") or ""), str(meta.get("project_id") or ""))
+        items.append(
+            {
+                "platform": "antigravity",
+                "prefix": "AGY",
+                "conv_id": cid,
+                "title": str(meta.get("title") or ""),
+                "workspace": ws,
+                "path": tpath,
+                "conv_dir": conv_dir,
+                "sig": {"file": tpath.name, "mtime_ns": st.st_mtime_ns, "size": st.st_size, "md": md_sigs},
+            }
+        )
+    return items
+
+
+def parse_antigravity_item(item: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    tpath: Path = item["path"]
+    conv_dir: Path = item["conv_dir"]
+    cid = item["conv_id"]
+
+    messages: list[dict[str, Any]] = []
+    pending_thinking: list[str] = []
+    pending_tools: list[dict[str, Any]] = []
+
+    with tpath.open("r", encoding="utf-8", errors="replace") as f:
+        for line_no, line in enumerate(f):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            stype = obj.get("type")
+            created_at = obj.get("created_at") or ""
+
+            if stype == "USER_INPUT":
+                if obj.get("source") not in (None, "USER_EXPLICIT"):
+                    continue
+                utext = _extract_agy_user_text(str(obj.get("content") or ""))
+                if not utext:
+                    continue
+                pending_thinking, pending_tools = [], []
+                messages.append(
+                    {
+                        "uuid": f"agy-{cid}-line-{line_no}",
+                        "sender": "human",
+                        "created_at": created_at,
+                        "text_clean": utext,
+                        "thinking": "",
+                        "tool_summary": [],
+                    }
+                )
+            elif stype == "PLANNER_RESPONSE":
+                th = (obj.get("thinking") or "").strip()
+                if th:
+                    pending_thinking.append(th)
+                tcalls = obj.get("tool_calls")
+                if isinstance(tcalls, list):
+                    for tc in tcalls:
+                        if isinstance(tc, dict) and tc.get("name"):
+                            entry: dict[str, Any] = {"name": tc["name"]}
+                            args = tc.get("args")
+                            if isinstance(args, dict):
+                                for k in ("Path", "path", "CommandLine", "query", "ToolName", "toolSummary"):
+                                    v = args.get(k)
+                                    if isinstance(v, str) and v.strip():
+                                        entry[k] = v.strip()[:160]
+                                        if len(entry) >= 3:
+                                            break
+                            pending_tools.append(entry)
+                raw_reply = obj.get("content")
+                if isinstance(raw_reply, dict):
+                    raw_reply = raw_reply.get("response") or raw_reply.get("text") or ""
+                reply = str(raw_reply or "").strip()
+                if reply:
+                    messages.append(
+                        {
+                            "uuid": f"agy-{cid}-line-{line_no}",
+                            "sender": "assistant",
+                            "created_at": created_at,
+                            "text_clean": reply,
+                            "thinking": "\n\n".join(pending_thinking).strip(),
+                            "tool_summary": pending_tools,
+                        }
+                    )
+                    pending_thinking, pending_tools = [], []
+
+    artifacts: list[dict[str, Any]] = []
+    for md in sorted(conv_dir.glob("*.md")):
+        if not md.is_file():
+            continue
+        body = md.read_text(encoding="utf-8", errors="replace").strip()
+        if len(body) >= 80:
+            artifacts.append(
+                {
+                    "tool_name": "antigravity_artifact",
+                    "title": md.name,
+                    "file_path": str(md),
+                    "content": body,
+                    "created_at": _iso_from_mtime(md),
+                }
+            )
+    return messages, artifacts
+
+
+# ======================================================================
+# Adapter 2: Claude Code (~/.claude/projects/*/*.jsonl)
+# ======================================================================
+
+
+def discover_claude_code_chats(claude_dir: Path | None = None) -> list[dict[str, Any]]:
+    root = (claude_dir or (Path.home() / ".claude")) / "projects"
+    if not root.exists():
+        return []
+    items: list[dict[str, Any]] = []
+    for jf in sorted(root.rglob("*.jsonl")):
+        if jf.name.startswith("agent-") or jf.stat().st_size == 0:
+            continue
+        st = jf.stat()
+        cid = _stable_uuid("cc", jf.stem)
+        ws = jf.parent.name.strip("-").split("-")[-1] or jf.parent.name
+        items.append(
+            {
+                "platform": "claude-code",
+                "prefix": "CC",
+                "conv_id": cid,
+                "title": "",
+                "workspace": ws,
+                "path": jf,
+                "sig": {"file": jf.name, "mtime_ns": st.st_mtime_ns, "size": st.st_size},
+            }
+        )
+    return items
+
+
+def parse_claude_code_item(item: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    jf: Path = item["path"]
+    cid = item["conv_id"]
+    messages: list[dict[str, Any]] = []
+
+    with jf.open("r", encoding="utf-8", errors="replace") as f:
+        for line_no, line in enumerate(f):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            rtype = obj.get("type")
+            if rtype not in ("user", "assistant"):
+                continue
+            if obj.get("isMeta") or obj.get("isSidechain"):
+                continue
+            msg = obj.get("message")
+            if not isinstance(msg, dict):
+                continue
+            mc = msg.get("content")
+            created_at = obj.get("timestamp") or _iso_from_mtime(jf)
+
+            texts: list[str] = []
+            thinks: list[str] = []
+            if isinstance(mc, str) and mc.strip():
+                texts.append(mc.strip())
+            elif isinstance(mc, list):
+                for blk in mc:
+                    if not isinstance(blk, dict):
+                        continue
+                    if blk.get("type") == "text" and (blk.get("text") or "").strip():
+                        texts.append(blk["text"].strip())
+                    elif blk.get("type") == "thinking" and (blk.get("thinking") or "").strip():
+                        thinks.append(blk["thinking"].strip())
+            clean = "\n\n".join(texts).strip()
+            if not clean:
+                continue
+            messages.append(
+                {
+                    "uuid": f"cc-{cid}-line-{line_no}",
+                    "sender": "human" if rtype == "user" else "assistant",
+                    "created_at": created_at,
+                    "text_clean": clean,
+                    "thinking": "\n\n".join(thinks).strip(),
+                    "tool_summary": [],
+                }
+            )
+    return messages, []
+
+
+# ======================================================================
+# Adapter 3: Codex (~/.codex/sessions/**/*.jsonl)
+# ======================================================================
+
+
+def discover_codex_chats(codex_dir: Path | None = None) -> list[dict[str, Any]]:
+    root = (codex_dir or (Path.home() / ".codex")) / "sessions"
+    if not root.exists():
+        return []
+    items: list[dict[str, Any]] = []
+    for jf in sorted(root.rglob("*.jsonl")):
+        if jf.stat().st_size == 0:
+            continue
+        st = jf.stat()
+        cid = _stable_uuid("cdx", jf.stem)
+        items.append(
+            {
+                "platform": "codex",
+                "prefix": "CDX",
+                "conv_id": cid,
+                "title": "",
+                "workspace": "codex",
+                "path": jf,
+                "sig": {"file": jf.name, "mtime_ns": st.st_mtime_ns, "size": st.st_size},
+            }
+        )
+    return items
+
+
+def parse_codex_item(item: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    jf: Path = item["path"]
+    cid = item["conv_id"]
+    messages: list[dict[str, Any]] = []
+
+    with jf.open("r", encoding="utf-8", errors="replace") as f:
+        for line_no, line in enumerate(f):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            created_at = obj.get("timestamp") or _iso_from_mtime(jf)
+            otype = obj.get("type")
+            payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else obj
+
+            if otype == "session_meta" and isinstance(payload, dict) and payload.get("cwd"):
+                item["workspace"] = Path(str(payload["cwd"])).name or "codex"
+                continue
+
+            # Support both response_item(type=message) and direct role/content records
+            role = None
+            content = None
+            if otype == "response_item" and isinstance(payload, dict) and payload.get("type") == "message":
+                role = payload.get("role")
+                content = payload.get("content")
+            elif otype == "event_msg" and isinstance(payload, dict) and payload.get("type") in ("user_message", "agent_message"):
+                role = "user" if payload["type"] == "user_message" else "assistant"
+                content = payload.get("message")
+            elif obj.get("role") in ("user", "assistant"):
+                role = obj["role"]
+                content = obj.get("content")
+
+            if role not in ("user", "assistant"):
+                continue
+
+            texts: list[str] = []
+            if isinstance(content, str) and content.strip():
+                texts.append(content.strip())
+            elif isinstance(content, list):
+                for blk in content:
+                    if isinstance(blk, dict) and blk.get("type") in ("input_text", "output_text", "text"):
+                        t = (blk.get("text") or "").strip()
+                        if t:
+                            texts.append(t)
+            clean = "\n\n".join(texts).strip()
+            if not clean:
+                continue
+            # Avoid duplicating exact consecutive user/assistant lines emitted in both response_item and event_msg
+            sender = "human" if role == "user" else "assistant"
+            if messages and messages[-1]["sender"] == sender and messages[-1]["text_clean"] == clean:
+                continue
+            messages.append(
+                {
+                    "uuid": f"cdx-{cid}-line-{line_no}",
+                    "sender": sender,
+                    "created_at": created_at,
+                    "text_clean": clean,
+                    "thinking": "",
+                    "tool_summary": [],
+                }
+            )
+    return messages, []
+
+
+# ======================================================================
+# Unified Incremental Upsert
+# ======================================================================
+
+
+def upsert_synced_conversation(
+    conn: sqlite3.Connection,
+    embedder: EmbeddingEngine,
+    item: dict[str, Any],
+    messages: list[dict[str, Any]],
+    artifacts: list[dict[str, Any]],
+) -> dict[str, Any]:
+    conv_id = item["conv_id"]
+    short_id = conv_id[:8]
+    prefix_tag = item["prefix"]
+    ws = item["workspace"]
+    raw_title = (item.get("title") or "").strip()
+    if not raw_title:
+        first_h = next((m["text_clean"] for m in messages if m["sender"] == "human"), "")
+        raw_title = first_h.splitlines()[0][:55].strip() if first_h else f"{prefix_tag} {short_id}"
+
+    display_name = f"[{prefix_tag}:{ws}] {raw_title}"
+    summary = f"{item['platform']} conversation | workspace={ws} | id={conv_id}"
+    created_at = next((m["created_at"] for m in messages if m["created_at"]), datetime.now(timezone.utc).isoformat())
+    updated_at = next((m["created_at"] for m in reversed(messages) if m["created_at"]), created_at)
+
+    conn.execute("DELETE FROM chunks WHERE conversation_uuid = ?", (conv_id,))
+    conn.execute("DELETE FROM attachments WHERE conversation_uuid = ?", (conv_id,))
+    conn.execute("DELETE FROM extracted_artifacts WHERE conversation_uuid = ?", (conv_id,))
+    conn.execute("DELETE FROM messages WHERE conversation_uuid = ?", (conv_id,))
+    conn.execute("DELETE FROM conversations WHERE uuid = ?", (conv_id,))
+
+    total_text_chars = sum(len(m["text_clean"]) for m in messages)
+    conn.execute(
+        """
+        INSERT INTO conversations(
+            uuid, short_id, name, summary, created_at, updated_at,
+            message_count, main_branch_count, has_branches,
+            total_text_chars, attachment_count, artifact_count
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?)
+        """,
+        (
+            conv_id,
+            short_id,
+            display_name,
+            summary,
+            created_at,
+            updated_at,
+            len(messages),
+            len(messages),
+            total_text_chars,
+            len(artifacts),
+        ),
+    )
+
+    chunk_rows: list[dict[str, Any]] = []
+    for idx, m in enumerate(messages):
+        turn_idx = idx + 1
+        conn.execute(
+            """
+            INSERT INTO messages(
+                uuid, conversation_uuid, parent_message_uuid, seq_index,
+                is_main_branch, main_turn_index, sender, created_at, updated_at,
+                text_clean, thinking, tool_summary, files_json
+            ) VALUES (?, ?, NULL, ?, 1, ?, ?, ?, ?, ?, ?, ?, '[]')
+            """,
+            (
+                m["uuid"],
+                conv_id,
+                idx,
+                turn_idx,
+                m["sender"],
+                m["created_at"],
+                m["created_at"],
+                m["text_clean"],
+                m["thinking"],
+                json.dumps(m["tool_summary"], ensure_ascii=False),
+            ),
+        )
+        txt_idx = m["text_clean"][:MAX_SINGLE_MSG_INDEX_CHARS]
+        if txt_idx:
+            prefix = f"[{display_name}] ({m['created_at'][:10]}, {m['sender']}): "
+            for piece in chunk_text(txt_idx, max_chars=800, overlap=120):
+                chunk_rows.append(
+                    {
+                        "source_type": "message",
+                        "source_id": m["uuid"],
+                        "conversation_uuid": conv_id,
+                        "conversation_name": display_name,
+                        "message_uuid": m["uuid"],
+                        "message_index": turn_idx,
+                        "sender": m["sender"],
+                        "created_at": m["created_at"],
+                        "title": display_name,
+                        "text": f"{prefix}{piece}",
+                    }
+                )
+
+    anchor_uuid = messages[0]["uuid"] if messages else f"{prefix_tag.lower()}-{conv_id}-art"
+    for art in artifacts:
+        body = art["content"]
+        cur = conn.execute(
+            """
+            INSERT INTO extracted_artifacts(
+                conversation_uuid, message_uuid, tool_name,
+                title, file_path, content, char_len, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                conv_id,
+                anchor_uuid,
+                art["tool_name"],
+                art["title"],
+                art["file_path"],
+                body,
+                len(body),
+                art["created_at"],
+            ),
+        )
+        eart_id = str(cur.lastrowid)
+        prefix = f"[{display_name} | Artifact: {art['title']}] ({art['created_at'][:10]}): "
+        for piece in chunk_text(body[:MAX_ARTIFACT_INDEX_CHARS], max_chars=850, overlap=120):
+            chunk_rows.append(
+                {
+                    "source_type": "extracted_artifact",
+                    "source_id": eart_id,
+                    "conversation_uuid": conv_id,
+                    "conversation_name": display_name,
+                    "message_uuid": anchor_uuid,
+                    "message_index": None,
+                    "sender": "assistant",
+                    "created_at": art["created_at"],
+                    "title": f"{display_name} — {art['title']}",
+                    "text": f"{prefix}{piece}",
+                }
+            )
+
+    if chunk_rows:
+        fts_list = [tokenize_for_fts(c["text"]) for c in chunk_rows]
+        blobs: list[bytes] = []
+        for start in range(0, len(chunk_rows), 128):
+            end = min(start + 128, len(chunk_rows))
+            mat = embedder.embed_passages([c["text"] for c in chunk_rows[start:end]], batch_size=64)
+            for i in range(end - start):
+                blobs.append(mat[i].tobytes())
+        conn.executemany(
+            """
+            INSERT INTO chunks(
+                source_type, source_id, conversation_uuid, conversation_name,
+                message_uuid, message_index, sender, created_at, title, text,
+                fts_tokens, embedding
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    c["source_type"],
+                    c["source_id"],
+                    c["conversation_uuid"],
+                    c["conversation_name"],
+                    c["message_uuid"],
+                    c["message_index"],
+                    c["sender"],
+                    c["created_at"],
+                    c["title"],
+                    c["text"],
+                    fts_list[i],
+                    blobs[i],
+                )
+                for i, c in enumerate(chunk_rows)
+            ],
+        )
+
+    return {
+        "platform": item["platform"],
+        "conversation_id": conv_id,
+        "short_id": short_id,
+        "name": display_name,
+        "messages": len(messages),
+        "artifacts": len(artifacts),
+        "chunks": len(chunk_rows),
+    }
+
+
+def sync_local_agents(
+    db_path: Path = DB_PATH,
+    platforms: str = "auto",
+    force: bool = False,
+    quiet: bool = False,
+    model_cache_dir: Path = MODEL_CACHE_DIR,
+    antigravity_dir: Path | None = None,
+    claude_dir: Path | None = None,
+    codex_dir: Path | None = None,
+) -> dict[str, Any]:
+    t0 = time.time()
+    db_path = Path(db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = db_path.parent / ".sync_local_agents.lock"
+
+    want = (
+        {"antigravity", "claude-code", "codex"}
+        if platforms.strip().lower() == "auto"
+        else {p.strip().lower() for p in platforms.split(",") if p.strip()}
+    )
+
+    with lock_file.open("w") as lf:
+        try:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"status": "skipped_locked", "message": "Another sync is already running."}
+
+        discovered: list[dict[str, Any]] = []
+        if "antigravity" in want:
+            discovered.extend(discover_antigravity_chats(antigravity_dir))
+        if "claude-code" in want:
+            discovered.extend(discover_claude_code_chats(claude_dir))
+        if "codex" in want:
+            discovered.extend(discover_codex_chats(codex_dir))
+
+        conn = sqlite3.connect(str(db_path), timeout=30.0)
+        try:
+            state_row = conn.execute(
+                "SELECT value FROM meta WHERE key = ?", (SYNC_STATE_KEY,)
+            ).fetchone()
+            sync_state: dict[str, Any] = json.loads(state_row[0]) if state_row else {}
+
+            model_row = conn.execute(
+                "SELECT value FROM meta WHERE key = 'embedding_model'"
+            ).fetchone()
+            model_name = model_row[0] if model_row else DEFAULT_EMBED_MODEL
+            embedder: EmbeddingEngine | None = None
+
+            synced: list[dict[str, Any]] = []
+            skipped_unchanged = 0
+
+            parsers = {
+                "antigravity": parse_antigravity_item,
+                "claude-code": parse_claude_code_item,
+                "codex": parse_codex_item,
+            }
+
+            for item in discovered:
+                cid = item["conv_id"]
+                sig = item["sig"]
+                if not force and sync_state.get(cid) == sig:
+                    skipped_unchanged += 1
+                    continue
+
+                messages, artifacts = parsers[item["platform"]](item)
+                if not messages and not artifacts:
+                    sync_state[cid] = sig
+                    continue
+
+                if embedder is None:
+                    embedder = EmbeddingEngine(
+                        model_name=model_name, cache_dir=model_cache_dir
+                    )
+
+                res = upsert_synced_conversation(conn, embedder, item, messages, artifacts)
+                sync_state[cid] = sig
+                synced.append(res)
+                if not quiet:
+                    print(
+                        f"[sync] {res['name']} ({res['short_id']}): "
+                        f"{res['messages']} turns, {res['artifacts']} artifacts, {res['chunks']} chunks",
+                        flush=True,
+                    )
+
+            stats = refresh_meta_stats(conn) if synced else None
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                (SYNC_STATE_KEY, json.dumps(sync_state, ensure_ascii=False)),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('last_local_sync', ?)",
+                (datetime.now(timezone.utc).isoformat(),),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    return {
+        "status": "ok",
+        "platforms": sorted(want),
+        "elapsed_seconds": round(time.time() - t0, 2),
+        "synced_count": len(synced),
+        "skipped_unchanged": skipped_unchanged,
+        "synced": synced,
+        "updated_stats": stats,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Incrementally sync local Antigravity, Claude Code, and Codex conversations into memory.db."
+    )
+    parser.add_argument("--db", type=Path, default=DB_PATH)
+    parser.add_argument("--platforms", type=str, default="auto", help="auto or comma-separated: antigravity,claude-code,codex")
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--quiet", action="store_true")
+    args = parser.parse_args()
+
+    res = sync_local_agents(
+        db_path=args.db, platforms=args.platforms, force=args.force, quiet=args.quiet
+    )
+    if not args.quiet or res.get("synced_count", 0) > 0:
+        print(
+            f"[sync] {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} "
+            f"status={res['status']} synced={res.get('synced_count', 0)} "
+            f"unchanged={res.get('skipped_unchanged', 0)} "
+            f"elapsed={res.get('elapsed_seconds', 0)}s",
+            flush=True,
+        )
+
+
+if __name__ == "__main__":
+    main()
