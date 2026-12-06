@@ -6,6 +6,15 @@ Gives your coding agent **100% local, offline, zero-API-cost long-term memory** 
 - Exported web chat archives (e.g., Claude `conversations.json` / `.zip`, memories, projects, attachments, in-chat artifacts, and rescued Session `.har` transcripts), **and**
 - Ongoing local agent conversations across all projects and standalone chats (automatically incrementally synced in the background with **0 LLM tokens**).
 
+### At a Glance: How It Compares
+
+| Dimension | **raw-rag-agent-memory** | LLM Summarization / Graph Memory | Cloud Memory Plugins | Plain `MEMORY.md` Only |
+| :--- | :--- | :--- | :--- | :--- |
+| **Fidelity & Temporal Chains** | **100% verbatim history** + chronological state-log order | Lossy extraction/summarization (hurts recall per `arXiv:2610.30755`, `2601.00821`) | Depends on vendor summarization pipeline | Manual notes only; loses full chat context |
+| **Background Sync Cost** | **0 LLM tokens** (local ONNX + OS scheduler, 100% offline) | Burns API/LLM tokens on every turn or session | Cloud API dependency / paid tiers | Zero tokens, but requires manual upkeep |
+| **Multi-Entity Precision** | Local **Cross-Encoder reranker** + **Gram–Schmidt residual diversity** (`<1 ms`) | Flat vector / graph traversal; prone to duplicate-entity crowding | Black-box retrieval | No semantic or full-history search |
+| **Cross-Tool & Migration** | **Claude web export + HAR rescue** + **Antigravity / Claude Code / Codex** + single-chat resume | Usually single-tool, forward-only | Vendor-locked cloud store | Single-agent static file; hits 24 KB rule cap fast |
+
 ---
 
 ## Why Raw-RAG Instead of Complex Agentic Memory?
