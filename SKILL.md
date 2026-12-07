@@ -118,11 +118,43 @@ LOCAL_MEMORY_HOME="$MEMORY_HOME" \
    "$MEMORY_HOME/memory_mcp/.venv/bin/python" "$MEMORY_HOME/memory_mcp/sync_local_agents.py" --platforms auto
    ```
 2. Install the zero-token periodic background sync (every 15 minutes via macOS
-   LaunchAgent or Linux cron):
+   LaunchAgent, Linux cron, or Windows Task Scheduler). On macOS or Linux, run
+   the following command.
    ```bash
    LOCAL_MEMORY_HOME="$MEMORY_HOME" \
    "$MEMORY_HOME/memory_mcp/.venv/bin/python" "$MEMORY_HOME/memory_mcp/install_scheduler.py" --interval 900 --platforms auto
    ```
+
+#### Windows PowerShell
+
+Use the Windows account whose local conversations you want to sync. After
+initializing the runtime's `.venv` with `uv sync`, set `LOCAL_MEMORY_HOME` to
+your deployed memory directory and run the initial sync and scheduler installer.
+
+```powershell
+$env:LOCAL_MEMORY_HOME = 'C:\Local Agent Memory'
+$env:HF_HUB_OFFLINE = '1'
+Set-Location -LiteralPath (Join-Path $env:LOCAL_MEMORY_HOME 'memory_mcp')
+& '.\.venv\Scripts\python.exe' '.\sync_local_agents.py' --platforms auto
+& '.\.venv\Scripts\python.exe' '.\install_scheduler.py' --interval 900 --platforms auto
+```
+
+Task Scheduler creates one `raw-rag-agent-memory-sync-<user SID>` task for the
+current account. It runs offline while that account is signed in, using the
+bundled Python and the `LOCAL_MEMORY_*` settings captured at install time.
+Set any overrides, such as `LOCAL_MEMORY_DB_PATH` or
+`LOCAL_MEMORY_MODEL_CACHE`, before running the installer. Re-run it to update
+the existing task when the settings, runtime location, or `--platforms`
+selection change. The interval defaults to 900 seconds and supports values
+from 60 seconds to 31 days. The first scheduled run is one interval after
+installation.
+
+From the runtime directory, remove the task for the current account with the
+following command.
+
+```powershell
+& '.\.venv\Scripts\python.exe' '.\install_scheduler.py' --uninstall
+```
 
 ### Phase 6: Register MCP Server & Write Global Hot Memory
 
