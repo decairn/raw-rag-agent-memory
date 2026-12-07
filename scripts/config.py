@@ -52,6 +52,18 @@ GLOBAL_RULE_PATH = Path(
 RULE_WARN_BYTES = int(os.environ.get("LOCAL_MEMORY_RULE_WARN_BYTES", "21000"))
 RULE_LIMIT_BYTES = int(os.environ.get("LOCAL_MEMORY_RULE_LIMIT_BYTES", "24000"))
 
+# Optional isolated-instance name (separates LaunchAgent/cron labels & logs cleanly)
+INSTANCE_NAME = os.environ.get("LOCAL_MEMORY_INSTANCE", "default").strip() or "default"
+
+# Default platform filter for sync_local_conversations ("auto" or e.g. "codex")
+DEFAULT_SYNC_PLATFORMS = (
+    os.environ.get("LOCAL_MEMORY_SYNC_PLATFORMS", "auto").strip() or "auto"
+)
+
+# Indexing length caps: 0 means unlimited (index full message/artifact with zero silent cutoff)
+MAX_MSG_INDEX_CHARS = int(os.environ.get("LOCAL_MEMORY_MAX_MSG_INDEX_CHARS", "0"))
+MAX_ARTIFACT_INDEX_CHARS = int(os.environ.get("LOCAL_MEMORY_MAX_ARTIFACT_INDEX_CHARS", "0"))
+
 CONVERSATIONS_JSON = EXPORT_DIR / "conversations.json"
 CONVERSATIONS_ZIP = EXPORT_DIR / "conversations-000.zip"
 MEMORIES_DIR = EXPORT_DIR / "memories"

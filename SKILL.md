@@ -123,6 +123,18 @@ LOCAL_MEMORY_HOME="$MEMORY_HOME" \
    LOCAL_MEMORY_HOME="$MEMORY_HOME" \
    "$MEMORY_HOME/memory_mcp/.venv/bin/python" "$MEMORY_HOME/memory_mcp/install_scheduler.py" --interval 900 --platforms auto
    ```
+3. **Isolated Instance Mode (coexisting safely with another installation)**:
+   If another memory instance is already running on the same machine (for example,
+   an existing Antigravity installation alongside a standalone Codex setup), pass
+   `--instance <name>` and narrow `--platforms` so LaunchAgent labels, cron tags,
+   logs, and databases stay completely isolated:
+   ```bash
+   LOCAL_MEMORY_HOME="$MEMORY_HOME" \
+   "$MEMORY_HOME/memory_mcp/.venv/bin/python" "$MEMORY_HOME/memory_mcp/install_scheduler.py" \
+     --interval 900 --platforms codex --instance codex
+   ```
+   Set `LOCAL_MEMORY_INSTANCE="codex"` and `LOCAL_MEMORY_SYNC_PLATFORMS="codex"`
+   in the MCP server `env` as well.
 
 ### Phase 6: Register MCP Server & Write Global Hot Memory
 
@@ -157,6 +169,12 @@ the newly registered MCP tools and global rules become active.
 - **Do NOT add lossy LLM summarization/graph mutation to `memory.db`**: Raw
   history preserves temporal chains and beats extracted artifacts (`arXiv:2610.30755`,
   `arXiv:2601.00821`).
+- **Append-Only Long-Chat Efficiency & Full-Message Indexing**: When new turns
+  are appended to an already-synced conversation, `sync_local_agents.py` reuses
+  the unchanged prefix and embeds only the newly added turns (instead of
+  rebuilding the whole chat). Full messages and artifacts are indexed without a
+  12,000-char silent cutoff by default (`LOCAL_MEMORY_MAX_MSG_INDEX_CHARS=0`;
+  set a positive integer only if you want an explicit cap).
 - **Two-Tier Living Memory Loop**:
   - Detailed/routine updates → `add_memory_note` in `memory.db`.
   - Major status transitions or new lasting preferences → update the relevant

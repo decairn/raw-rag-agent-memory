@@ -17,15 +17,21 @@ from urllib.parse import unquote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from config import DATA_DIR, DB_PATH, DEFAULT_EMBED_MODEL, MODEL_CACHE_DIR
+from config import (
+    DATA_DIR,
+    DB_PATH,
+    DEFAULT_EMBED_MODEL,
+    DEFAULT_SYNC_PLATFORMS,
+    MAX_ARTIFACT_INDEX_CHARS,
+    MAX_MSG_INDEX_CHARS,
+    MODEL_CACHE_DIR,
+)
 from embeddings import EmbeddingEngine
 from ingest import refresh_meta_stats
 from text_utils import chunk_text, tokenize_for_fts
 
 SYNC_STATE_KEY = "local_agents_sync_state"
 USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
-MAX_SINGLE_MSG_INDEX_CHARS = 12_000
-MAX_ARTIFACT_INDEX_CHARS = 30_000
 
 
 def _iso_from_mtime(path: Path) -> str:
@@ -421,6 +427,7 @@ def upsert_synced_conversation(
     item: dict[str, Any],
     messages: list[dict[str, Any]],
     artifacts: list[dict[str, Any]],
+    force: bool = False,
 ) -> dict[str, Any]:
     conv_id = item["conv_id"]
     short_id = conv_id[:8]
@@ -435,38 +442,121 @@ def upsert_synced_conversation(
     summary = f"{item['platform']} conversation | workspace={ws} | id={conv_id}"
     created_at = next((m["created_at"] for m in messages if m["created_at"]), datetime.now(timezone.utc).isoformat())
     updated_at = next((m["created_at"] for m in reversed(messages) if m["created_at"]), created_at)
-
-    conn.execute("DELETE FROM chunks WHERE conversation_uuid = ?", (conv_id,))
-    conn.execute("DELETE FROM attachments WHERE conversation_uuid = ?", (conv_id,))
-    conn.execute("DELETE FROM extracted_artifacts WHERE conversation_uuid = ?", (conv_id,))
-    conn.execute("DELETE FROM messages WHERE conversation_uuid = ?", (conv_id,))
-    conn.execute("DELETE FROM conversations WHERE uuid = ?", (conv_id,))
-
     total_text_chars = sum(len(m["text_clean"]) for m in messages)
-    conn.execute(
-        """
-        INSERT INTO conversations(
-            uuid, short_id, name, summary, created_at, updated_at,
-            message_count, main_branch_count, has_branches,
-            total_text_chars, attachment_count, artifact_count
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?)
-        """,
-        (
-            conv_id,
-            short_id,
-            display_name,
-            summary,
-            created_at,
-            updated_at,
-            len(messages),
-            len(messages),
-            total_text_chars,
-            len(artifacts),
-        ),
-    )
+
+    # Detect unchanged leading message prefix for true append-only incremental indexing
+    prefix_len = 0
+    existing_conv = conn.execute(
+        "SELECT name FROM conversations WHERE uuid = ?", (conv_id,)
+    ).fetchone()
+    if not force and existing_conv is not None and existing_conv[0] == display_name:
+        existing_msgs = conn.execute(
+            """
+            SELECT uuid, seq_index, sender, text_clean
+            FROM messages
+            WHERE conversation_uuid = ?
+            ORDER BY seq_index
+            """,
+            (conv_id,),
+        ).fetchall()
+        for old_row, new_m in zip(existing_msgs, messages):
+            if (
+                old_row[0] == new_m["uuid"]
+                and old_row[1] == prefix_len
+                and old_row[2] == new_m["sender"]
+                and old_row[3] == new_m["text_clean"]
+            ):
+                prefix_len += 1
+            else:
+                break
+
+    incremental = prefix_len > 0
+    if incremental:
+        sync_mode = "incremental_append"
+        conn.execute(
+            "DELETE FROM messages WHERE conversation_uuid = ? AND seq_index >= ?",
+            (conv_id, prefix_len),
+        )
+        conn.execute(
+            """
+            DELETE FROM chunks
+            WHERE conversation_uuid = ? AND source_type = 'message' AND message_index > ?
+            """,
+            (conv_id, prefix_len),
+        )
+        conn.execute(
+            """
+            UPDATE conversations
+            SET summary = ?, created_at = ?, updated_at = ?,
+                message_count = ?, main_branch_count = ?,
+                total_text_chars = ?, artifact_count = ?
+            WHERE uuid = ?
+            """,
+            (
+                summary,
+                created_at,
+                updated_at,
+                len(messages),
+                len(messages),
+                total_text_chars,
+                len(artifacts),
+                conv_id,
+            ),
+        )
+        existing_arts = conn.execute(
+            """
+            SELECT file_path, title, content
+            FROM extracted_artifacts
+            WHERE conversation_uuid = ?
+            ORDER BY id
+            """,
+            (conv_id,),
+        ).fetchall()
+        new_art_sig = [(a["file_path"], a["title"], a["content"]) for a in artifacts]
+        old_art_sig = [(r[0], r[1], r[2]) for r in existing_arts]
+        rebuild_artifacts = new_art_sig != old_art_sig
+        if rebuild_artifacts:
+            conn.execute(
+                "DELETE FROM chunks WHERE conversation_uuid = ? AND source_type = 'extracted_artifact'",
+                (conv_id,),
+            )
+            conn.execute(
+                "DELETE FROM extracted_artifacts WHERE conversation_uuid = ?",
+                (conv_id,),
+            )
+    else:
+        sync_mode = "full_rebuild"
+        rebuild_artifacts = True
+        conn.execute("DELETE FROM chunks WHERE conversation_uuid = ?", (conv_id,))
+        conn.execute("DELETE FROM attachments WHERE conversation_uuid = ?", (conv_id,))
+        conn.execute("DELETE FROM extracted_artifacts WHERE conversation_uuid = ?", (conv_id,))
+        conn.execute("DELETE FROM messages WHERE conversation_uuid = ?", (conv_id,))
+        conn.execute("DELETE FROM conversations WHERE uuid = ?", (conv_id,))
+        conn.execute(
+            """
+            INSERT INTO conversations(
+                uuid, short_id, name, summary, created_at, updated_at,
+                message_count, main_branch_count, has_branches,
+                total_text_chars, attachment_count, artifact_count
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?)
+            """,
+            (
+                conv_id,
+                short_id,
+                display_name,
+                summary,
+                created_at,
+                updated_at,
+                len(messages),
+                len(messages),
+                total_text_chars,
+                len(artifacts),
+            ),
+        )
 
     chunk_rows: list[dict[str, Any]] = []
-    for idx, m in enumerate(messages):
+    for idx in range(prefix_len, len(messages)):
+        m = messages[idx]
         turn_idx = idx + 1
         conn.execute(
             """
@@ -489,7 +579,11 @@ def upsert_synced_conversation(
                 json.dumps(m["tool_summary"], ensure_ascii=False),
             ),
         )
-        txt_idx = m["text_clean"][:MAX_SINGLE_MSG_INDEX_CHARS]
+        txt_idx = (
+            m["text_clean"][:MAX_MSG_INDEX_CHARS]
+            if MAX_MSG_INDEX_CHARS > 0
+            else m["text_clean"]
+        )
         if txt_idx:
             prefix = f"[{display_name}] ({m['created_at'][:10]}, {m['sender']}): "
             for piece in chunk_text(txt_idx, max_chars=800, overlap=120):
@@ -508,44 +602,50 @@ def upsert_synced_conversation(
                     }
                 )
 
-    anchor_uuid = messages[0]["uuid"] if messages else f"{prefix_tag.lower()}-{conv_id}-art"
-    for art in artifacts:
-        body = art["content"]
-        cur = conn.execute(
-            """
-            INSERT INTO extracted_artifacts(
-                conversation_uuid, message_uuid, tool_name,
-                title, file_path, content, char_len, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                conv_id,
-                anchor_uuid,
-                art["tool_name"],
-                art["title"],
-                art["file_path"],
-                body,
-                len(body),
-                art["created_at"],
-            ),
-        )
-        eart_id = str(cur.lastrowid)
-        prefix = f"[{display_name} | Artifact: {art['title']}] ({art['created_at'][:10]}): "
-        for piece in chunk_text(body[:MAX_ARTIFACT_INDEX_CHARS], max_chars=850, overlap=120):
-            chunk_rows.append(
-                {
-                    "source_type": "extracted_artifact",
-                    "source_id": eart_id,
-                    "conversation_uuid": conv_id,
-                    "conversation_name": display_name,
-                    "message_uuid": anchor_uuid,
-                    "message_index": None,
-                    "sender": "assistant",
-                    "created_at": art["created_at"],
-                    "title": f"{display_name} — {art['title']}",
-                    "text": f"{prefix}{piece}",
-                }
+    if rebuild_artifacts:
+        anchor_uuid = messages[0]["uuid"] if messages else f"{prefix_tag.lower()}-{conv_id}-art"
+        for art in artifacts:
+            body = art["content"]
+            cur = conn.execute(
+                """
+                INSERT INTO extracted_artifacts(
+                    conversation_uuid, message_uuid, tool_name,
+                    title, file_path, content, char_len, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    conv_id,
+                    anchor_uuid,
+                    art["tool_name"],
+                    art["title"],
+                    art["file_path"],
+                    body,
+                    len(body),
+                    art["created_at"],
+                ),
             )
+            eart_id = str(cur.lastrowid)
+            prefix = f"[{display_name} | Artifact: {art['title']}] ({art['created_at'][:10]}): "
+            art_idx = (
+                body[:MAX_ARTIFACT_INDEX_CHARS]
+                if MAX_ARTIFACT_INDEX_CHARS > 0
+                else body
+            )
+            for piece in chunk_text(art_idx, max_chars=850, overlap=120):
+                chunk_rows.append(
+                    {
+                        "source_type": "extracted_artifact",
+                        "source_id": eart_id,
+                        "conversation_uuid": conv_id,
+                        "conversation_name": display_name,
+                        "message_uuid": anchor_uuid,
+                        "message_index": None,
+                        "sender": "assistant",
+                        "created_at": art["created_at"],
+                        "title": f"{display_name} — {art['title']}",
+                        "text": f"{prefix}{piece}",
+                    }
+                )
 
     if chunk_rows:
         fts_list = [tokenize_for_fts(c["text"]) for c in chunk_rows]
@@ -587,7 +687,10 @@ def upsert_synced_conversation(
         "conversation_id": conv_id,
         "short_id": short_id,
         "name": display_name,
+        "sync_mode": sync_mode,
         "messages": len(messages),
+        "reused_messages": prefix_len,
+        "new_messages": len(messages) - prefix_len,
         "artifacts": len(artifacts),
         "chunks": len(chunk_rows),
     }
@@ -595,7 +698,7 @@ def upsert_synced_conversation(
 
 def sync_local_agents(
     db_path: Path = DB_PATH,
-    platforms: str = "auto",
+    platforms: str = DEFAULT_SYNC_PLATFORMS,
     force: bool = False,
     quiet: bool = False,
     model_cache_dir: Path = MODEL_CACHE_DIR,
@@ -667,7 +770,9 @@ def sync_local_agents(
                         model_name=model_name, cache_dir=model_cache_dir
                     )
 
-                res = upsert_synced_conversation(conn, embedder, item, messages, artifacts)
+                res = upsert_synced_conversation(
+                    conn, embedder, item, messages, artifacts, force=force
+                )
                 sync_state[cid] = sig
                 synced.append(res)
                 if not quiet:
@@ -706,7 +811,12 @@ def main() -> None:
         description="Incrementally sync local Antigravity, Claude Code, and Codex conversations into memory.db."
     )
     parser.add_argument("--db", type=Path, default=DB_PATH)
-    parser.add_argument("--platforms", type=str, default="auto", help="auto or comma-separated: antigravity,claude-code,codex")
+    parser.add_argument(
+        "--platforms",
+        type=str,
+        default=DEFAULT_SYNC_PLATFORMS,
+        help="auto or comma-separated: antigravity,claude-code,codex",
+    )
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args()

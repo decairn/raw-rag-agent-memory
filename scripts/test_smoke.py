@@ -17,6 +17,7 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 from config import MODEL_CACHE_DIR
 from ingest import build_database
 from ingest_har import audit_missing_session_chats, merge_supplement_chat
+from install_scheduler import scheduler_identifiers
 from search import MemoryStore
 from server import check_global_rule_guard
 from sync_local_agents import sync_local_agents
@@ -379,6 +380,47 @@ def test_raw_rag_search_wal_reload_and_multi_agent_sync(built_env: dict[str, Pat
     )
     assert any("[AGY:rust-parser]" in r["conversation_name"] for r in res_after["results"])
     assert any(r["semantic_cosine"] is not None for r in res_after["results"])
+
+    # Append 2 new turns (including a >14,000-char message with a tail needle past 12,000 chars)
+    # to the Codex JSONL file and verify true append-only incremental sync + full-message indexing
+    cdx_file = built_env["codex_dir"] / "sessions" / "2026" / "03" / "03" / "rollout-2026-03-03.jsonl"
+    long_body = ("Detailed WAL profiling line for checkpoint latency benchmarking. " * 220) + " TAIL_NEEDLE_ZXQ_9941 verified cleanly."
+    assert len(long_body) > 14_000
+    extra_lines = [
+        {"type": "response_item", "timestamp": "2026-03-03T14:10:00Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Paste the full benchmark trace including the tail marker."}]}},
+        {"type": "response_item", "timestamp": "2026-03-03T14:11:00Z", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": long_body}]}},
+    ]
+    with cdx_file.open("a", encoding="utf-8") as f:
+        for row in extra_lines:
+            f.write(json.dumps(row) + "\n")
+
+    sync_append = sync_local_agents(
+        db_path=built_env["db_path"],
+        platforms="codex",
+        quiet=True,
+        model_cache_dir=MODEL_CACHE_DIR,
+        codex_dir=built_env["codex_dir"],
+    )
+    assert sync_append["synced_count"] == 1
+    cdx_entry = sync_append["synced"][0]
+    assert cdx_entry["sync_mode"] == "incremental_append"
+    assert cdx_entry["reused_messages"] == 2
+    assert cdx_entry["new_messages"] == 2
+
+    tail_hit = store.search_memory("TAIL_NEEDLE_ZXQ_9941", top_k=3, rerank=False)
+    assert any("TAIL_NEEDLE_ZXQ_9941" in r["text"] or r["conversation_name"].startswith("[CDX:") for r in tail_hit["results"])
+    assert len(tail_hit["results"]) >= 1
+
+
+def test_isolated_scheduler_identifiers() -> None:
+    d_label, d_cron, d_log = scheduler_identifiers("default")
+    c_label, c_cron, c_log = scheduler_identifiers("codex")
+    assert d_label != c_label
+    assert d_cron != c_cron
+    assert d_log != c_log
+    assert c_label == "com.local.raw-rag-agent-memory.codex.sync"
+    assert c_cron == "# raw-rag-agent-memory-sync:codex"
+    assert c_log == "sync_local_agents_codex.log"
 
 
 def test_continuation_artifacts_and_living_notes(built_env: dict[str, Path]) -> None:

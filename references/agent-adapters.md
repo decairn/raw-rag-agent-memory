@@ -88,3 +88,26 @@ provenance is always clear:
 Pass `--platforms antigravity`, `--platforms claude-code`, `--platforms codex`,
 or comma-separated combinations (e.g. `--platforms antigravity,codex`) if you
 only want to sync specific tools.
+
+---
+
+## 4. Isolated Instance Mode (Running Multiple Installations Side-by-Side)
+
+If you already run one memory instance (e.g. for Antigravity) and want a
+separate isolated instance (e.g. dedicated to Codex or a separate work profile)
+without colliding on macOS LaunchAgent plists, Linux cron markers, logs, or
+SQLite databases:
+
+1. Use a separate `LOCAL_MEMORY_HOME` (or `LOCAL_MEMORY_DB_PATH`).
+2. Pass `--instance <name>` and a scoped `--platforms <agent>` to `install_scheduler.py`:
+   ```bash
+   LOCAL_MEMORY_HOME="$MEMORY_HOME" \
+   "$MEMORY_HOME/memory_mcp/.venv/bin/python" "$MEMORY_HOME/memory_mcp/install_scheduler.py" \
+     --interval 900 --platforms codex --instance codex
+   ```
+   This registers a dedicated LaunchAgent (`com.local.raw-rag-agent-memory.codex.sync`)
+   or cron marker (`# raw-rag-agent-memory-sync:codex`) and separate log file
+   (`sync_local_agents_codex.log`), leaving the default instance untouched.
+3. Add `LOCAL_MEMORY_INSTANCE = "codex"` and `LOCAL_MEMORY_SYNC_PLATFORMS = "codex"`
+   to that agent's MCP server `env` block so on-demand `sync_local_conversations`
+   calls stay scoped to the same platform.

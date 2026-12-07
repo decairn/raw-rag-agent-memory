@@ -19,7 +19,9 @@ from config import (
     DB_PATH,
     DEFAULT_RERANK_CANDIDATES,
     DEFAULT_RERANK_MODEL,
+    DEFAULT_SYNC_PLATFORMS,
     GLOBAL_RULE_PATH,
+    INSTANCE_NAME,
     MODEL_CACHE_DIR,
     RULE_LIMIT_BYTES,
     RULE_WARN_BYTES,
@@ -373,7 +375,7 @@ def delete_memory_note(note_id: int) -> str:
 
 @mcp.tool()
 def sync_local_conversations(
-    platforms: str = "auto",
+    platforms: str = DEFAULT_SYNC_PLATFORMS,
     force: bool = False,
 ) -> str:
     """Incrementally sync local coding-agent conversations (Antigravity, Claude Code, Codex) into memory.db.
@@ -404,6 +406,8 @@ def get_memory_stats() -> str:
     stats = json.loads(meta.get("stats_json", "{}")) if meta.get("stats_json") else {}
     guard = check_global_rule_guard()
     payload: dict[str, Any] = {
+        "instance": INSTANCE_NAME,
+        "default_sync_platforms": DEFAULT_SYNC_PLATFORMS,
         "db_path": str(DB_PATH),
         "embedding_model": meta.get("embedding_model"),
         "embedding_dim": int(meta.get("embedding_dim") or 0),
