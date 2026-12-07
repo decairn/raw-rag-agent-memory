@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
+import errno
 import hashlib
 import json
 import re
@@ -14,6 +14,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -614,10 +619,22 @@ def sync_local_agents(
         else {p.strip().lower() for p in platforms.split(",") if p.strip()}
     )
 
-    with lock_file.open("w") as lf:
+    with lock_file.open("a+b") as lf:
         try:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+            if sys.platform == "win32":
+                # Lock the same byte even when the file is empty or already exists.
+                lf.seek(0)
+                msvcrt.locking(lf.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            contention = (
+                exc.errno == errno.EACCES
+                if sys.platform == "win32"
+                else isinstance(exc, BlockingIOError)
+            )
+            if not contention:
+                raise
             return {"status": "skipped_locked", "message": "Another sync is already running."}
 
         discovered: list[dict[str, Any]] = []
