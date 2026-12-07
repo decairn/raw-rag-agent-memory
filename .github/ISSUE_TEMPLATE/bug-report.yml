@@ -1,0 +1,33 @@
+name: Bug report
+description: Report unexpected behavior in Raw RAG Agent Memory.
+body:
+  - type: markdown
+    attributes:
+      value: Public issues are visible to everyone. Remove private conversation text, personal details, and credentials from examples and logs.
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What happened?
+      description: Describe the behavior you saw and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Include the command or MCP tool involved, if applicable. Use sample data when possible.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include your operating system, agent or MCP client, and repository version or commit if known.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error messages or logs
+      description: Paste the relevant excerpt with sensitive information removed.
+      render: text
