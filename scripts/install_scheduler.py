@@ -28,6 +28,7 @@ from config import (
 BASE_LAUNCHD_LABEL = "com.local.raw-rag-agent-memory.sync"
 BASE_CRON_MARKER = "# raw-rag-agent-memory-sync"
 WINDOWS_TASK_PREFIX = "raw-rag-agent-memory-sync"
+WINDOWS_SYNC_LAUNCHER = "run_windows_sync.py"
 WINDOWS_MIN_INTERVAL = 60
 WINDOWS_MAX_INTERVAL = 31 * 24 * 60 * 60
 
@@ -230,14 +231,10 @@ def _windows_sync_arguments(platforms: str, slug: str) -> list[str]:
     )
     # Encode the environment so Scheduler's %VAR% substitution and Windows
     # command-line quoting cannot alter its values.
-    encoded_env = base64.b64encode(json.dumps(environment).encode("ascii")).decode("ascii")
-    launcher = (
-        "import base64, json, os, runpy, sys; "
-        "os.environ.update(json.loads(base64.b64decode(sys.argv[1]))); "
-        "sys.argv = sys.argv[2:]; "
-        "runpy.run_path(sys.argv[0], run_name='__main__')"
-    )
-    return ["-c", launcher, encoded_env, "sync_local_agents.py", "--platforms", platforms, "--quiet"]
+    _, _, log_name = scheduler_identifiers(slug)
+    payload = json.dumps([environment, str(DATA_DIR / log_name)])
+    encoded = base64.b64encode(payload.encode("ascii")).decode("ascii")
+    return [WINDOWS_SYNC_LAUNCHER, encoded, "sync_local_agents.py", "--platforms", platforms, "--quiet"]
 
 
 def _run_windows_scheduler(slug: str, **request: bool | int | str) -> str:
@@ -258,9 +255,12 @@ def _run_windows_scheduler(slug: str, **request: bool | int | str) -> str:
 
 
 def install_windows_task(interval: int, platforms: str, instance: str = INSTANCE_NAME) -> str:
-    python_bin = SCRIPTS_DIR / ".venv" / "Scripts" / "python.exe"
+    python_bin = SCRIPTS_DIR / ".venv" / "Scripts" / "pythonw.exe"
     if not python_bin.is_file():
         raise FileNotFoundError(f"Bundled Python not found at {python_bin}. Run uv sync in {SCRIPTS_DIR} first.")
+    launcher = SCRIPTS_DIR / WINDOWS_SYNC_LAUNCHER
+    if not launcher.is_file():
+        raise FileNotFoundError(f"Scheduled sync launcher not found at {launcher}. Copy the updated runtime scripts first.")
     slug = sanitize_instance_name(instance)
     return _run_windows_scheduler(
         slug,
