@@ -1,8 +1,10 @@
-"""Cross-platform zero-token background scheduler installer (macOS LaunchAgent / Linux cron) with isolated-instance support."""
+"""Install isolated background sync with LaunchAgent, cron, or Windows Task Scheduler."""
 
 from __future__ import annotations
 
 import argparse
+import base64
+import json
 import os
 import platform
 import re
@@ -16,6 +18,7 @@ from config import (
     DATA_DIR,
     DB_PATH,
     DEFAULT_SYNC_PLATFORMS,
+    EXPORT_DIR,
     INSTANCE_NAME,
     MEMORY_HOME,
     MODEL_CACHE_DIR,
@@ -24,6 +27,60 @@ from config import (
 
 BASE_LAUNCHD_LABEL = "com.local.raw-rag-agent-memory.sync"
 BASE_CRON_MARKER = "# raw-rag-agent-memory-sync"
+WINDOWS_TASK_PREFIX = "raw-rag-agent-memory-sync"
+WINDOWS_MIN_INTERVAL = 60
+WINDOWS_MAX_INTERVAL = 31 * 24 * 60 * 60
+
+# Use the Task Scheduler COM API for second-resolution repetition and for
+# distinguishing a missing task from other removal errors by HRESULT.
+WINDOWS_SCHEDULER_COMMAND = r"""
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+try {
+    $request = ConvertFrom-Json -InputObject ([Console]::In.ReadToEnd())
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $taskName = $request.task_prefix + '-' + $sid
+    $service = New-Object -ComObject 'Schedule.Service'
+    $service.Connect()
+    $folder = $service.GetFolder('\')
+
+    if ($request.uninstall) {
+        try {
+            $folder.DeleteTask($taskName, 0)
+        } catch {
+            # HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+            if ($_.Exception.GetBaseException().HResult -ne -2147024894) { throw }
+        }
+    } else {
+        $task = $service.NewTask(0)
+        $task.Principal.UserId = $sid
+        $task.Principal.LogonType = 3  # TASK_LOGON_INTERACTIVE_TOKEN
+        $task.Principal.RunLevel = 0   # TASK_RUNLEVEL_LUA
+        $task.Settings.MultipleInstances = 2  # TASK_INSTANCES_IGNORE_NEW
+        $task.Settings.DisallowStartIfOnBatteries = $false
+        $task.Settings.StopIfGoingOnBatteries = $false
+
+        $trigger = $task.Triggers.Create(1)  # TASK_TRIGGER_TIME
+        $interval = [TimeSpan]::FromSeconds($request.interval_seconds)
+        $firstRun = [DateTime]::UtcNow.Add($interval)
+        $trigger.StartBoundary = $firstRun.ToString("yyyy-MM-ddTHH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
+        $trigger.Repetition.Interval = [Xml.XmlConvert]::ToString($interval)
+
+        $action = $task.Actions.Create(0)  # TASK_ACTION_EXEC
+        $action.Path = $request.executable
+        $action.Arguments = $request.arguments
+        $action.WorkingDirectory = $request.working_directory
+
+        # TASK_CREATE_OR_UPDATE = 6, TASK_LOGON_INTERACTIVE_TOKEN = 3
+        $null = $folder.RegisterTaskDefinition($taskName, $task, 6, $sid, $null, 3, $null)
+    }
+    [Console]::WriteLine($taskName)
+} catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
+}
+"""
 
 
 def sanitize_instance_name(instance: str) -> str:
@@ -160,6 +217,64 @@ def uninstall_linux_cron(instance: str = INSTANCE_NAME) -> str:
     return marker
 
 
+def _windows_sync_arguments(platforms: str, slug: str) -> list[str]:
+    environment = {key: value for key, value in os.environ.items() if key.startswith("LOCAL_MEMORY_")}
+    environment.update(
+        LOCAL_MEMORY_HOME=str(MEMORY_HOME),
+        LOCAL_MEMORY_EXPORT_DIR=str(EXPORT_DIR),
+        LOCAL_MEMORY_DATA_DIR=str(DATA_DIR),
+        LOCAL_MEMORY_DB_PATH=str(DB_PATH),
+        LOCAL_MEMORY_MODEL_CACHE=str(MODEL_CACHE_DIR),
+        LOCAL_MEMORY_INSTANCE=slug,
+        HF_HUB_OFFLINE="1",
+    )
+    # Encode the environment so Scheduler's %VAR% substitution and Windows
+    # command-line quoting cannot alter its values.
+    encoded_env = base64.b64encode(json.dumps(environment).encode("ascii")).decode("ascii")
+    launcher = (
+        "import base64, json, os, runpy, sys; "
+        "os.environ.update(json.loads(base64.b64decode(sys.argv[1]))); "
+        "sys.argv = sys.argv[2:]; "
+        "runpy.run_path(sys.argv[0], run_name='__main__')"
+    )
+    return ["-c", launcher, encoded_env, "sync_local_agents.py", "--platforms", platforms, "--quiet"]
+
+
+def _run_windows_scheduler(slug: str, **request: bool | int | str) -> str:
+    task_prefix = WINDOWS_TASK_PREFIX if slug == "default" else f"{WINDOWS_TASK_PREFIX}-{slug}"
+    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    command = base64.b64encode(WINDOWS_SCHEDULER_COMMAND.encode("utf-16-le")).decode("ascii")
+    result = subprocess.run(
+        [str(powershell), "-NoProfile", "-NonInteractive", "-EncodedCommand", command],
+        input=json.dumps({"task_prefix": task_prefix, **request}),
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if result.returncode:
+        detail = result.stderr.strip() or result.stdout.strip() or "no diagnostic output"
+        raise RuntimeError(f"Task Scheduler exited with status {result.returncode}: {detail}")
+    return result.stdout.strip()
+
+
+def install_windows_task(interval: int, platforms: str, instance: str = INSTANCE_NAME) -> str:
+    python_bin = SCRIPTS_DIR / ".venv" / "Scripts" / "python.exe"
+    if not python_bin.is_file():
+        raise FileNotFoundError(f"Bundled Python not found at {python_bin}. Run uv sync in {SCRIPTS_DIR} first.")
+    slug = sanitize_instance_name(instance)
+    return _run_windows_scheduler(
+        slug,
+        interval_seconds=interval,
+        executable=str(python_bin),
+        arguments=subprocess.list2cmdline(_windows_sync_arguments(platforms, slug)),
+        working_directory=str(SCRIPTS_DIR),
+    )
+
+
+def uninstall_windows_task(instance: str = INSTANCE_NAME) -> str:
+    return _run_windows_scheduler(sanitize_instance_name(instance), uninstall=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Install or remove OS-native periodic local-agent memory sync (supports isolated instances)."
@@ -195,13 +310,21 @@ def main() -> None:
         else:
             line = install_linux_cron(args.interval, args.platforms, args.instance)
             print(f"[scheduler] Installed Linux cron entry: {line}")
+    elif sysname == "Windows":
+        if not args.uninstall and not WINDOWS_MIN_INTERVAL <= args.interval <= WINDOWS_MAX_INTERVAL:
+            parser.error(f"Windows --interval must be between {WINDOWS_MIN_INTERVAL} and {WINDOWS_MAX_INTERVAL} seconds")
+        try:
+            if args.uninstall:
+                task = uninstall_windows_task(args.instance)
+                print(f"[scheduler] Removed Windows scheduled task if present: {task}")
+            else:
+                task = install_windows_task(args.interval, args.platforms, args.instance)
+                print(f"[scheduler] Installed or updated Windows scheduled task ({args.interval}s): {task}")
+        except (OSError, RuntimeError) as exc:
+            operation = "remove" if args.uninstall else "install or update"
+            parser.exit(1, f"[scheduler] Could not {operation} Windows scheduled task: {exc}\n")
     else:
-        print(
-            "[scheduler] On Windows, register a Task Scheduler job running:\n"
-            f'  "{SCRIPTS_DIR / ".venv/Scripts/python.exe"}" "{SCRIPTS_DIR / "sync_local_agents.py"}" '
-            f"--platforms {args.platforms} --quiet",
-            file=sys.stderr,
-        )
+        parser.exit(1, f"[scheduler] Unsupported operating system: {sysname}\n")
 
 
 if __name__ == "__main__":
