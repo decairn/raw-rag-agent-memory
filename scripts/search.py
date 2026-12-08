@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -21,7 +23,17 @@ from config import (
     MODEL_CACHE_DIR,
 )
 from embeddings import EmbeddingEngine, RerankEngine
+from ingest import VECTOR_CACHE_SCHEMA_SQL
 from text_utils import build_fts_query, chunk_text, tokenize_for_fts
+
+
+@dataclass(frozen=True)
+class VectorCache:
+    generations: tuple[str, str] | None
+    ids: np.ndarray
+    matrix: np.ndarray
+    id_to_row: dict[int, int]
+    filter_metadata: dict[int, tuple[str, str, str]]
 
 
 class MemoryStore:
@@ -36,11 +48,7 @@ class MemoryStore:
         self.model_cache_dir = Path(model_cache_dir)
         self._embedder: EmbeddingEngine | None = None
         self._reranker: RerankEngine | None = None
-        self._vec_ids: np.ndarray | None = None
-        self._vec_matrix: np.ndarray | None = None
-        self._vec_id_to_row: dict[int, int] = {}
-        self._vec_meta: dict[int, tuple[str, str, str]] = {}  # chunk_id -> (source_type, conv_uuid, created_at)
-        self._vec_db_sig: tuple[int, int, int, int] | None = None
+        self._vector_cache: VectorCache | None = None
 
     def _connect(self) -> sqlite3.Connection:
         if not self.db_path.exists():
@@ -72,68 +80,68 @@ class MemoryStore:
             )
         return self._reranker
 
-    def invalidate_vector_cache(self) -> None:
-        self._vec_ids = None
-        self._vec_matrix = None
-        self._vec_id_to_row = {}
-        self._vec_meta = {}
-        self._vec_db_sig = None
+    @staticmethod
+    def _vector_generations(conn: sqlite3.Connection) -> tuple[str, str] | None:
+        generations = dict(conn.execute(
+            "SELECT key, value FROM meta WHERE key IN ('vector_generation', 'vector_filter_generation')"
+        ))
+        if len(generations) == 2:
+            return generations["vector_generation"], generations["vector_filter_generation"]
+        return None
 
-    def _db_signature(self) -> tuple[int, int, int, int]:
-        """Track both memory.db and memory.db-wal so external background syncs hot-reload cleanly."""
-        st = self.db_path.stat()
-        wal = Path(f"{self.db_path}-wal")
-        if wal.exists():
-            wst = wal.stat()
-            return (st.st_mtime_ns, st.st_size, wst.st_mtime_ns, wst.st_size)
-        return (st.st_mtime_ns, st.st_size, 0, 0)
+    def _ensure_vector_cache(self) -> VectorCache:
+        cache = self._vector_cache
+        with closing(self._connect()) as conn:
+            # Read the generation and any changed rows from the same WAL snapshot.
+            conn.execute("BEGIN")
+            generations = self._vector_generations(conn)
+            if generations is None:
+                conn.rollback()
+                try:
+                    conn.executescript("BEGIN IMMEDIATE;\n" + VECTOR_CACHE_SCHEMA_SQL + "COMMIT;")
+                except sqlite3.OperationalError as exc:
+                    if (exc.sqlite_errorcode & 0xff) != sqlite3.SQLITE_READONLY:
+                        raise
+                    # A legacy read-only database can still be searched without caching.
+                    conn.rollback()
+                conn.execute("BEGIN")
+                generations = self._vector_generations(conn)
 
-    def _ensure_vector_cache(self) -> tuple[np.ndarray, np.ndarray]:
-        cur_sig = self._db_signature()
-        if (
-            self._vec_ids is not None
-            and self._vec_matrix is not None
-            and self._vec_db_sig == cur_sig
-        ):
-            return self._vec_ids, self._vec_matrix
+            if cache is not None and generations is not None and cache.generations == generations:
+                return cache
 
-        with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT id, source_type, conversation_uuid, created_at, embedding
-                FROM chunks
-                WHERE embedding IS NOT NULL
-                ORDER BY id
-                """
-            ).fetchall()
+            if (
+                cache is not None
+                and cache.generations is not None
+                and generations is not None
+                and cache.generations[0] == generations[0]
+            ):
+                ids, matrix, id_to_row = cache.ids, cache.matrix, cache.id_to_row
+                metadata_rows = conn.execute(
+                    """
+                    SELECT id, source_type, conversation_uuid, created_at
+                    FROM chunks WHERE embedding IS NOT NULL
+                    """
+                ).fetchall()
+            else:
+                metadata_rows = conn.execute(
+                    """
+                    SELECT id, source_type, conversation_uuid, created_at, embedding
+                    FROM chunks WHERE embedding IS NOT NULL ORDER BY id
+                    """
+                ).fetchall()
+                ids = np.array([row["id"] for row in metadata_rows], dtype=np.int64)
+                vectors = [np.frombuffer(row["embedding"], dtype=np.float32) for row in metadata_rows]
+                matrix = np.vstack(vectors) if vectors else np.zeros((0, 0), dtype=np.float32)
+                id_to_row = {int(cid): index for index, cid in enumerate(ids)}
 
-        if not rows:
-            self._vec_ids = np.zeros((0,), dtype=np.int64)
-            self._vec_matrix = np.zeros((0, 0), dtype=np.float32)
-            self._vec_id_to_row = {}
-            self._vec_meta = {}
-            self._vec_db_sig = cur_sig
-            return self._vec_ids, self._vec_matrix
-
-        ids: list[int] = []
-        vecs: list[np.ndarray] = []
-        meta_map: dict[int, tuple[str, str, str]] = {}
-        for r in rows:
-            cid = int(r["id"])
-            ids.append(cid)
-            vecs.append(np.frombuffer(r["embedding"], dtype=np.float32))
-            meta_map[cid] = (
-                r["source_type"] or "",
-                r["conversation_uuid"] or "",
-                r["created_at"] or "",
-            )
-
-        self._vec_ids = np.asarray(ids, dtype=np.int64)
-        self._vec_matrix = np.vstack(vecs).astype(np.float32)
-        self._vec_id_to_row = {cid: idx for idx, cid in enumerate(ids)}
-        self._vec_meta = meta_map
-        self._vec_db_sig = cur_sig
-        return self._vec_ids, self._vec_matrix
+        metadata = {
+            row["id"]: (row["source_type"] or "", row["conversation_uuid"] or "", row["created_at"] or "")
+            for row in metadata_rows
+        }
+        cache = VectorCache(generations, ids, matrix, id_to_row, metadata)
+        self._vector_cache = cache
+        return cache
 
     # ------------------------------------------------------------------
     # Conversation lookup & resolution
@@ -370,8 +378,10 @@ class MemoryStore:
         sem_ranks: dict[int, int] = {}
         sem_scores: dict[int, float] = {}
         q_vec: np.ndarray | None = None
+        vector_cache: VectorCache | None = None
         if mode in ("hybrid", "semantic"):
-            vec_ids, vec_mat = self._ensure_vector_cache()
+            vector_cache = self._ensure_vector_cache()
+            vec_ids, vec_mat = vector_cache.ids, vector_cache.matrix
             if vec_mat.shape[0] > 0:
                 q_vec = self._get_embedder().embed_query(query)
                 sims = vec_mat @ q_vec
@@ -384,7 +394,7 @@ class MemoryStore:
                 ):
                     mask = np.fromiter(
                         (
-                            passes_filters(*self._vec_meta[int(cid)])
+                            passes_filters(*vector_cache.filter_metadata[int(cid)])
                             for cid in vec_ids
                         ),
                         dtype=bool,
@@ -500,8 +510,8 @@ class MemoryStore:
             diverse
             and len(dedup_ids) > top_k
             and q_vec is not None
-            and self._vec_matrix is not None
-            and all(cid in self._vec_id_to_row for cid in dedup_ids)
+            and vector_cache is not None
+            and all(cid in vector_cache.id_to_row for cid in dedup_ids)
         ):
             base_scores = np.array(
                 [rerank_scores[cid] if rerank_applied else stage1_lookup[cid] for cid in dedup_ids],
@@ -514,7 +524,7 @@ class MemoryStore:
                 else np.ones_like(base_scores)
             )
             cand_vecs = np.vstack(
-                [self._vec_matrix[self._vec_id_to_row[cid]] for cid in dedup_ids]
+                [vector_cache.matrix[vector_cache.id_to_row[cid]] for cid in dedup_ids]
             ).astype(np.float64)
 
             chosen_idx: list[int] = [0]
@@ -1082,7 +1092,6 @@ class MemoryStore:
                 )
             conn.commit()
 
-        self.invalidate_vector_cache()
         return {
             "note_id": note_id,
             "title": title,
@@ -1117,5 +1126,4 @@ class MemoryStore:
                 (str(note_id),),
             )
             conn.commit()
-        self.invalidate_vector_cache()
         return {"note_id": note_id, "deleted": deleted > 0}
