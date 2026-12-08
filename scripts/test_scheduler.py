@@ -18,6 +18,8 @@ def windows_cli(monkeypatch, tmp_path):
     bundled_python.touch()
     (scripts_dir / "sync_local_agents.py").touch()
     monkeypatch.setattr(scheduler, "SCRIPTS_DIR", scripts_dir)
+    monkeypatch.setattr(scheduler, "INSTANCE_NAME", "default")
+    monkeypatch.setattr(scheduler, "DEFAULT_SYNC_PLATFORMS", "auto")
     monkeypatch.setattr(scheduler.platform, "system", lambda: "Windows")
     monkeypatch.setenv("SystemRoot", str(tmp_path / "Windows"))
     calls = []
@@ -61,6 +63,25 @@ def test_windows_uninstall_needs_no_virtualenv(windows_cli):
     assert calls[1:] == [{"task_prefix": calls[0]["task_prefix"], "uninstall": True}] * 2
 
 
+def test_windows_named_instances_use_separate_tasks_and_configured_defaults(windows_cli, monkeypatch):
+    invoke, calls, _ = windows_cli
+    invoke()
+    monkeypatch.setattr(scheduler, "INSTANCE_NAME", "personal use")
+    monkeypatch.setattr(scheduler, "DEFAULT_SYNC_PLATFORMS", "codex")
+    invoke()
+    invoke("--instance", "work", "--platforms", "claude-code")
+    invoke("--uninstall", "--instance", "work")
+    invoke("--uninstall")
+
+    default, personal, work, remove_work, remove_personal = calls
+    assert default["task_prefix"] == scheduler.WINDOWS_TASK_PREFIX
+    assert personal["task_prefix"] == scheduler.WINDOWS_TASK_PREFIX + "-personal-use"
+    assert personal["arguments"].endswith("sync_local_agents.py --platforms codex --quiet")
+    assert work["task_prefix"] == scheduler.WINDOWS_TASK_PREFIX + "-work"
+    assert remove_work["task_prefix"] == work["task_prefix"]
+    assert remove_personal["task_prefix"] == personal["task_prefix"]
+
+
 def test_windows_install_requires_bundled_python(windows_cli, capsys):
     invoke, calls, bundled_python = windows_cli
     bundled_python.unlink()
@@ -94,7 +115,8 @@ def test_windows_action_passes_offline_settings_and_arguments(monkeypatch, tmp_p
     (scripts_dir / "sync_local_agents.py").write_text(
         "import json, os, sys\n"
         "print(json.dumps([os.environ['HF_HUB_OFFLINE'], os.environ['LOCAL_MEMORY_HOME'], "
-        "os.environ['LOCAL_MEMORY_DB_PATH'], os.environ['LOCAL_MEMORY_EMBED_MODEL'], sys.argv]))\n",
+        "os.environ['LOCAL_MEMORY_DB_PATH'], os.environ['LOCAL_MEMORY_EMBED_MODEL'], "
+        "os.environ['LOCAL_MEMORY_INSTANCE'], sys.argv]))\n",
         encoding="utf-8",
     )
     memory_home = tmp_path / "mémoire & %PATH%"
@@ -104,12 +126,14 @@ def test_windows_action_passes_offline_settings_and_arguments(monkeypatch, tmp_p
     monkeypatch.setenv("LOCAL_MEMORY_EMBED_MODEL", "custom/embed model")
     monkeypatch.setenv("HF_HUB_OFFLINE", "0")
 
-    args = scheduler._windows_sync_arguments("codex,claude-code")
+    monkeypatch.setenv("LOCAL_MEMORY_INSTANCE", "old-instance")
+    args = scheduler._windows_sync_arguments("codex,claude-code", "work-laptop")
     result = subprocess.run(
         [sys.executable, *args], cwd=scripts_dir, capture_output=True, text=True, check=True,
     )
-    offline, home, database, model, argv = json.loads(result.stdout)
+    offline, home, database, model, instance, argv = json.loads(result.stdout)
     assert (offline, home, database, model) == ("1", str(memory_home), str(db_path), "custom/embed model")
+    assert instance == "work-laptop"
     assert Path(argv[0]).name == "sync_local_agents.py"
     assert argv[1:] == ["--platforms", "codex,claude-code", "--quiet"]
 

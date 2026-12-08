@@ -23,6 +23,7 @@ from config import (
     DATA_DIR,
     DB_PATH,
     DEFAULT_EMBED_MODEL,
+    MAX_MSG_INDEX_CHARS,
     MODEL_CACHE_DIR,
 )
 from embeddings import EmbeddingEngine
@@ -30,7 +31,6 @@ from ingest import refresh_meta_stats
 from text_utils import chunk_text, tokenize_for_fts
 
 NORMALIZED_DIR = DATA_DIR / "supplement_normalized"
-MAX_SINGLE_MSG_INDEX_CHARS = 12_000
 
 
 def audit_missing_session_chats(
@@ -357,7 +357,11 @@ def merge_supplement_chat(
                     json.dumps(m["tool_summary"], ensure_ascii=False),
                 ),
             )
-            txt_idx = m["text_clean"][:MAX_SINGLE_MSG_INDEX_CHARS]
+            txt_idx = (
+                m["text_clean"][:MAX_MSG_INDEX_CHARS]
+                if MAX_MSG_INDEX_CHARS > 0
+                else m["text_clean"]
+            )
             if txt_idx:
                 prefix = f"[{name}] ({m['created_at'][:10]}, {m['sender']}): "
                 for piece in chunk_text(txt_idx, max_chars=800, overlap=120):

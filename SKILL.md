@@ -124,6 +124,19 @@ LOCAL_MEMORY_HOME="$MEMORY_HOME" \
    LOCAL_MEMORY_HOME="$MEMORY_HOME" \
    "$MEMORY_HOME/memory_mcp/.venv/bin/python" "$MEMORY_HOME/memory_mcp/install_scheduler.py" --interval 900 --platforms auto
    ```
+3. **Isolated Instance Mode (coexisting safely with another installation)**:
+   If another memory instance is already running on the same machine (for example,
+   an existing Antigravity installation alongside a standalone Codex setup), use
+   a separate memory directory, pass `--instance <name>`, and narrow
+   `--platforms`. On macOS or Linux this gives the instance its own LaunchAgent
+   label or cron marker and log file.
+   ```bash
+   LOCAL_MEMORY_HOME="$MEMORY_HOME" \
+   "$MEMORY_HOME/memory_mcp/.venv/bin/python" "$MEMORY_HOME/memory_mcp/install_scheduler.py" \
+     --interval 900 --platforms codex --instance codex
+   ```
+   Set `LOCAL_MEMORY_INSTANCE="codex"` and `LOCAL_MEMORY_SYNC_PLATFORMS="codex"`
+   in the MCP server `env` as well.
 
 #### Windows PowerShell
 
@@ -139,7 +152,7 @@ Set-Location -LiteralPath (Join-Path $env:LOCAL_MEMORY_HOME 'memory_mcp')
 & '.\.venv\Scripts\python.exe' '.\install_scheduler.py' --interval 900 --platforms auto
 ```
 
-Task Scheduler creates one `raw-rag-agent-memory-sync-<user SID>` task for the
+Task Scheduler creates `raw-rag-agent-memory-sync-<user SID>` by default for the
 current account. It runs offline while that account is signed in, using the
 bundled Python and the `LOCAL_MEMORY_*` settings captured at install time.
 Set any overrides, such as `LOCAL_MEMORY_DB_PATH` or
@@ -148,6 +161,13 @@ the existing task when the settings, runtime location, or `--platforms`
 selection change. The interval defaults to 900 seconds and supports values
 from 60 seconds to 31 days. The first scheduled run is one interval after
 installation.
+
+For a separate Windows instance, use a separate memory directory and add
+`--instance <name>` to the installer command. Windows uses a task named
+`raw-rag-agent-memory-sync-<instance>-<user SID>` for that instance. Pass
+the same instance when updating or uninstalling it. The installer also
+accepts `LOCAL_MEMORY_INSTANCE` as the default for `--instance`.
+
 
 From the runtime directory, remove the task for the current account with the
 following command.
@@ -189,6 +209,12 @@ the newly registered MCP tools and global rules become active.
 - **Do NOT add lossy LLM summarization/graph mutation to `memory.db`**: Raw
   history preserves temporal chains and beats extracted artifacts (`arXiv:2610.30755`,
   `arXiv:2601.00821`).
+- **Append-Only Long-Chat Efficiency & Full-Message Indexing**: When new turns
+  are appended to an already-synced conversation, `sync_local_agents.py` reuses
+  the unchanged prefix and embeds only the newly added turns (instead of
+  rebuilding the whole chat). Full messages and artifacts are indexed without a
+  12,000-char silent cutoff by default (`LOCAL_MEMORY_MAX_MSG_INDEX_CHARS=0`;
+  set a positive integer only if you want an explicit cap).
 - **Two-Tier Living Memory Loop**:
   - Detailed/routine updates → `add_memory_note` in `memory.db`.
   - Major status transitions or new lasting preferences → update the relevant
