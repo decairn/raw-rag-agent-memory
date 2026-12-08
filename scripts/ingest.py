@@ -21,6 +21,7 @@ from config import (
     DATA_DIR,
     DB_PATH,
     DEFAULT_EMBED_MODEL,
+    MAX_ARTIFACT_INDEX_CHARS,
     MEMORIES_DIR,
     MODEL_CACHE_DIR,
     PROJECTS_DIR,
@@ -37,7 +38,6 @@ from text_utils import (
 INDEXABLE_ARTIFACT_EXTS = {
     ".md", ".txt", ".tex", ".bib", ".rst", ".org", ".json", ".yaml", ".yml", ".py", ".r", ".jl", ""
 }
-MAX_ARTIFACT_INDEX_CHARS = 35_000
 MAX_ATTACHMENT_INDEX_CHARS = 80_000
 
 SCHEMA_SQL = """
@@ -541,7 +541,11 @@ def ingest_conversations(
 
             ext = Path(art["file_path"]).suffix.lower() if art["file_path"] else ""
             if ext in INDEXABLE_ARTIFACT_EXTS and ext not in (".html", ".js", ".mjs", ".css"):
-                indexable = body[:MAX_ARTIFACT_INDEX_CHARS]
+                indexable = (
+                    body[:MAX_ARTIFACT_INDEX_CHARS]
+                    if MAX_ARTIFACT_INDEX_CHARS > 0
+                    else body
+                )
                 prefix = f"[{cname} | Artifact: {art['title']}] ({art['created_at'][:10]}): "
                 for piece in chunk_text(indexable, max_chars=850, overlap=120):
                     chunk_rows.append(

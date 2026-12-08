@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    
+permissions:
+  contents: read
+  
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        working-directory: scripts
+        run: uv sync --python 3.12
+
+      - name: Syntax check all Python scripts
+        working-directory: scripts
+        run: .venv/bin/python -m py_compile *.py
+
+      - name: Run offline unit and MCP stdio protocol checks
+        working-directory: scripts
+        env:
+          HF_HUB_OFFLINE: "1"
+        run: |
+          .venv/bin/pytest -v test_smoke.py -k "test_global_rule_size_guard or test_isolated_scheduler_identifiers"
+          .venv/bin/python - <<'PY'
+          import json, os, subprocess, sys, tempfile
+          from pathlib import Path
+
+          with tempfile.TemporaryDirectory() as td:
+              root = Path(td)
+              db_path = root / "data" / "memory.db"
+              rule_file = root / "GEMINI.md"
+              rule_file.write_text("x" * 21_500, encoding="utf-8")
+
+              subprocess.run(
+                  [sys.executable, "ingest.py", "--init-empty", "--no-embeddings", "--db", str(db_path)],
+                  check=True,
+              )
+
+              env = os.environ.copy()
+              env["HF_HUB_OFFLINE"] = "1"
+              env["LOCAL_MEMORY_DB_PATH"] = str(db_path)
+              env["LOCAL_MEMORY_GLOBAL_RULE_PATH"] = str(rule_file)
+
+              proc = subprocess.Popen(
+                  [sys.executable, "server.py"],
+                  stdin=subprocess.PIPE,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+                  text=True,
+                  env=env,
+              )
+              assert proc.stdin and proc.stdout
+
+              def rpc(msg):
+                  proc.stdin.write(json.dumps(msg) + "\n")
+                  proc.stdin.flush()
+                  line = proc.stdout.readline()
+                  assert line, f"Server exited early: {proc.stderr.read() if proc.stderr else ''}"
+                  return json.loads(line)
+
+              try:
+                  init = rpc({
+                      "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                      "params": {
+                          "protocolVersion": "2024-11-05",
+                          "capabilities": {},
+                          "clientInfo": {"name": "ci", "version": "1.0"},
+                      },
+                  })
+                  assert "result" in init
+                  proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+                  proc.stdin.flush()
+
+                  tools = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+                  names = {t["name"] for t in tools["result"]["tools"]}
+                  assert len(names) == 13, f"Expected 13 tools, got {len(names)}"
+
+                  add = rpc({
+                      "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                      "params": {
+                          "name": "add_memory_note",
+                          "arguments": {
+                              "title": "CI Check",
+                              "content": "Verified offline SQLite FTS5 indexing and 21 KB guard.",
+                              "category": "test",
+                          },
+                      },
+                  })
+                  add_out = json.loads(add["result"]["content"][0]["text"])
+                  assert add_out["chunks_indexed"] >= 1
+                  assert "global_memory_warning" in add_out
+
+                  hit = rpc({
+                      "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                      "params": {
+                          "name": "search_memory",
+                          "arguments": {"query": "SQLite FTS5 indexing", "mode": "keyword", "rerank": False},
+                      },
+                  })
+                  hit_out = json.loads(hit["result"]["content"][0]["text"])
+                  assert len(hit_out["results"]) >= 1
+                  print("CI MCP STDIO CHECK PASSED (13 tools + FTS5 + 21KB guard)")
+              finally:
+                  proc.terminate()
+                  proc.wait(timeout=5)
+          PY

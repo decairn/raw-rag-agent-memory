@@ -1,28 +1,60 @@
-"""Cross-platform zero-token background scheduler installer (macOS LaunchAgent / Linux cron)."""
+"""Cross-platform zero-token background scheduler installer (macOS LaunchAgent / Linux cron) with isolated-instance support."""
 
 from __future__ import annotations
 
 import argparse
 import os
 import platform
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from config import DATA_DIR, DB_PATH, MEMORY_HOME, MODEL_CACHE_DIR, SCRIPTS_DIR
+from config import (
+    DATA_DIR,
+    DB_PATH,
+    DEFAULT_SYNC_PLATFORMS,
+    INSTANCE_NAME,
+    MEMORY_HOME,
+    MODEL_CACHE_DIR,
+    SCRIPTS_DIR,
+)
 
-LAUNCHD_LABEL = "com.local.raw-rag-agent-memory.sync"
-CRON_MARKER = "# raw-rag-agent-memory-sync"
+BASE_LAUNCHD_LABEL = "com.local.raw-rag-agent-memory.sync"
+BASE_CRON_MARKER = "# raw-rag-agent-memory-sync"
 
 
-def install_macos_launchd(interval: int, platforms: str) -> Path:
-    plist_path = Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
+def sanitize_instance_name(instance: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", (instance or "").strip()).strip("-")
+    return slug or "default"
+
+
+def scheduler_identifiers(instance: str = "default") -> tuple[str, str, str]:
+    """Return (launchd_label, cron_marker, log_filename) unique to this instance."""
+    slug = sanitize_instance_name(instance)
+    if slug == "default":
+        return BASE_LAUNCHD_LABEL, BASE_CRON_MARKER, "sync_local_agents.log"
+    return (
+        f"com.local.raw-rag-agent-memory.{slug}.sync",
+        f"{BASE_CRON_MARKER}:{slug}",
+        f"sync_local_agents_{slug}.log",
+    )
+
+
+def install_macos_launchd(
+    interval: int,
+    platforms: str,
+    instance: str = INSTANCE_NAME,
+) -> tuple[str, Path]:
+    label, _, log_name = scheduler_identifiers(instance)
+    slug = sanitize_instance_name(instance)
+    plist_path = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
     plist_path.parent.mkdir(parents=True, exist_ok=True)
     python_bin = SCRIPTS_DIR / ".venv" / "bin" / "python"
     sync_script = SCRIPTS_DIR / "sync_local_agents.py"
-    log_path = DATA_DIR / "sync_local_agents.log"
+    log_path = DATA_DIR / log_name
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
     plist_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -30,7 +62,7 @@ def install_macos_launchd(interval: int, platforms: str) -> Path:
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>{LAUNCHD_LABEL}</string>
+    <string>{label}</string>
     <key>ProgramArguments</key>
     <array>
         <string>{python_bin}</string>
@@ -47,6 +79,8 @@ def install_macos_launchd(interval: int, platforms: str) -> Path:
         <string>{DB_PATH}</string>
         <key>LOCAL_MEMORY_MODEL_CACHE</key>
         <string>{MODEL_CACHE_DIR}</string>
+        <key>LOCAL_MEMORY_INSTANCE</key>
+        <string>{slug}</string>
         <key>HF_HUB_OFFLINE</key>
         <string>1</string>
     </dict>
@@ -64,80 +98,108 @@ def install_macos_launchd(interval: int, platforms: str) -> Path:
     plist_path.write_text(plist_xml, encoding="utf-8")
     uid = str(os.getuid())
     subprocess.run(
-        ["launchctl", "bootout", f"gui/{uid}/{LAUNCHD_LABEL}"],
+        ["launchctl", "bootout", f"gui/{uid}/{label}"],
         stderr=subprocess.DEVNULL,
         check=False,
     )
     subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)], check=True)
-    return plist_path
+    return label, plist_path
 
 
-def uninstall_macos_launchd() -> None:
-    plist_path = Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
+def uninstall_macos_launchd(instance: str = INSTANCE_NAME) -> str:
+    label, _, _ = scheduler_identifiers(instance)
+    plist_path = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
     uid = str(os.getuid())
     subprocess.run(
-        ["launchctl", "bootout", f"gui/{uid}/{LAUNCHD_LABEL}"],
+        ["launchctl", "bootout", f"gui/{uid}/{label}"],
         stderr=subprocess.DEVNULL,
         check=False,
     )
     if plist_path.exists():
         plist_path.unlink()
+    return label
 
 
-def install_linux_cron(interval_seconds: int, platforms: str) -> str:
+def install_linux_cron(
+    interval_seconds: int,
+    platforms: str,
+    instance: str = INSTANCE_NAME,
+) -> str:
+    _, marker, log_name = scheduler_identifiers(instance)
+    slug = sanitize_instance_name(instance)
     mins = max(1, interval_seconds // 60)
     python_bin = SCRIPTS_DIR / ".venv" / "bin" / "python"
     sync_script = SCRIPTS_DIR / "sync_local_agents.py"
-    log_path = DATA_DIR / "sync_local_agents.log"
+    log_path = DATA_DIR / log_name
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     line = (
-        f"*/{mins} * * * * HF_HUB_OFFLINE=1 LOCAL_MEMORY_HOME='{MEMORY_HOME}' "
-        f"'{python_bin}' '{sync_script}' --platforms '{platforms}' --quiet >> '{log_path}' 2>&1 {CRON_MARKER}"
+        f"*/{mins} * * * * HF_HUB_OFFLINE=1 "
+        f"LOCAL_MEMORY_HOME='{MEMORY_HOME}' "
+        f"LOCAL_MEMORY_DB_PATH='{DB_PATH}' "
+        f"LOCAL_MEMORY_MODEL_CACHE='{MODEL_CACHE_DIR}' "
+        f"LOCAL_MEMORY_INSTANCE='{slug}' "
+        f"'{python_bin}' '{sync_script}' --platforms '{platforms}' --quiet >> '{log_path}' 2>&1 {marker}"
     )
     existing = subprocess.run(["crontab", "-l"], capture_output=True, text=True, check=False)
     lines = [
         l for l in (existing.stdout.splitlines() if existing.returncode == 0 else [])
-        if CRON_MARKER not in l
+        if not l.rstrip().endswith(marker)
     ]
     lines.append(line)
     subprocess.run(["crontab", "-"], input="\n".join(lines) + "\n", text=True, check=True)
     return line
 
 
-def uninstall_linux_cron() -> None:
+def uninstall_linux_cron(instance: str = INSTANCE_NAME) -> str:
+    _, marker, _ = scheduler_identifiers(instance)
     existing = subprocess.run(["crontab", "-l"], capture_output=True, text=True, check=False)
     if existing.returncode != 0:
-        return
-    lines = [l for l in existing.stdout.splitlines() if CRON_MARKER not in l]
+        return marker
+    lines = [l for l in existing.stdout.splitlines() if not l.rstrip().endswith(marker)]
     subprocess.run(["crontab", "-"], input="\n".join(lines) + ("\n" if lines else ""), text=True, check=True)
+    return marker
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Install or remove OS-native periodic local-agent memory sync.")
+    parser = argparse.ArgumentParser(
+        description="Install or remove OS-native periodic local-agent memory sync (supports isolated instances)."
+    )
     parser.add_argument("--interval", type=int, default=900, help="Sync interval in seconds (default 900 = 15 min)")
-    parser.add_argument("--platforms", type=str, default="auto", help="auto or comma-separated platforms")
+    parser.add_argument(
+        "--platforms",
+        type=str,
+        default=DEFAULT_SYNC_PLATFORMS,
+        help="auto or comma-separated platforms (e.g. antigravity, claude-code, codex)",
+    )
+    parser.add_argument(
+        "--instance",
+        type=str,
+        default=INSTANCE_NAME,
+        help="Instance name for isolated coexistence (default 'default'; e.g. 'codex', 'work')",
+    )
     parser.add_argument("--uninstall", action="store_true")
     args = parser.parse_args()
 
     sysname = platform.system()
     if sysname == "Darwin":
         if args.uninstall:
-            uninstall_macos_launchd()
-            print(f"[scheduler] Removed macOS LaunchAgent {LAUNCHD_LABEL}")
+            label = uninstall_macos_launchd(args.instance)
+            print(f"[scheduler] Removed macOS LaunchAgent {label}")
         else:
-            p = install_macos_launchd(args.interval, args.platforms)
-            print(f"[scheduler] Installed & loaded macOS LaunchAgent ({args.interval}s): {p}")
+            label, p = install_macos_launchd(args.interval, args.platforms, args.instance)
+            print(f"[scheduler] Installed & loaded macOS LaunchAgent {label} ({args.interval}s): {p}")
     elif sysname == "Linux":
         if args.uninstall:
-            uninstall_linux_cron()
-            print("[scheduler] Removed Linux cron entry")
+            marker = uninstall_linux_cron(args.instance)
+            print(f"[scheduler] Removed Linux cron entry ({marker})")
         else:
-            line = install_linux_cron(args.interval, args.platforms)
+            line = install_linux_cron(args.interval, args.platforms, args.instance)
             print(f"[scheduler] Installed Linux cron entry: {line}")
     else:
         print(
             "[scheduler] On Windows, register a Task Scheduler job running:\n"
-            f'  "{SCRIPTS_DIR / ".venv/Scripts/python.exe"}" "{SCRIPTS_DIR / "sync_local_agents.py"}" --platforms {args.platforms} --quiet',
+            f'  "{SCRIPTS_DIR / ".venv/Scripts/python.exe"}" "{SCRIPTS_DIR / "sync_local_agents.py"}" '
+            f"--platforms {args.platforms} --quiet",
             file=sys.stderr,
         )
 

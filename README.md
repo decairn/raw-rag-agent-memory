@@ -1,5 +1,7 @@
 # raw-rag-agent-memory
 
+[![raw-rag-agent-memory MCP server](https://glama.ai/mcp/servers/ouruocun-dotcom/raw-rag-agent-memory/badges/score.svg)](https://glama.ai/mcp/servers/ouruocun-dotcom/raw-rag-agent-memory)
+
 A drop-in **Agent Skill + Local MCP Memory System** for desktop AI coding agents — built primarily for **Antigravity**, and cleanly adaptable to **Claude Code** and **Codex**.
 
 Gives your coding agent **100% local, offline, zero-API-cost long-term memory** across:
