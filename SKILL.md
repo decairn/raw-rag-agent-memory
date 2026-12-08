@@ -153,14 +153,30 @@ Set-Location -LiteralPath (Join-Path $env:LOCAL_MEMORY_HOME 'memory_mcp')
 ```
 
 Task Scheduler creates `raw-rag-agent-memory-sync-<user SID>` by default for the
-current account. It runs offline while that account is signed in, using the
-bundled Python and the `LOCAL_MEMORY_*` settings captured at install time.
+current account. It uses the virtual environment's `pythonw.exe` to run
+offline without opening a console while that account is signed in. The task
+uses the `LOCAL_MEMORY_*` settings captured at install time.
 Set any overrides, such as `LOCAL_MEMORY_DB_PATH` or
 `LOCAL_MEMORY_MODEL_CACHE`, before running the installer. Re-run it to update
 the existing task when the settings, runtime location, or `--platforms`
 selection change. The interval defaults to 900 seconds and supports values
 from 60 seconds to 31 days. The first scheduled run is one interval after
 installation.
+
+To switch an existing Windows task to the windowless action, copy the updated
+runtime scripts into `memory_mcp`, then run the installer from that directory
+as the same Windows account. Keep the environment, platform selection,
+interval, and instance arguments used for the existing task. For example,
+the command for a default 15-minute task that syncs Codex is
+
+```powershell
+& '.\.venv\Scripts\python.exe' '.\install_scheduler.py' --interval 900 --platforms codex
+```
+
+The installer updates the task in place. To diagnose a failed run, check
+**Last Run Result** in Task Scheduler and read `sync_local_agents.log` in
+the configured data directory (by default, `$env:LOCAL_MEMORY_HOME\data`).
+Named instances log to `sync_local_agents_<instance>.log` there.
 
 For a separate Windows instance, use a separate memory directory and add
 `--instance <name>` to the installer command. Windows uses a task named

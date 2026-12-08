@@ -34,6 +34,7 @@ jobs:
         env:
           HF_HUB_OFFLINE: "1"
         run: |
+          .venv/bin/pytest -v test_scheduler.py
           .venv/bin/pytest -v test_smoke.py -k "test_global_rule_size_guard or test_isolated_scheduler_identifiers"
           .venv/bin/python - <<'PY'
           import json, os, subprocess, sys, tempfile
