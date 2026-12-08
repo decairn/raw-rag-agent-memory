@@ -41,9 +41,6 @@ INDEXABLE_ARTIFACT_EXTS = {
 MAX_ATTACHMENT_INDEX_CHARS = 80_000
 
 SCHEMA_SQL = """
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
-
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -181,6 +178,38 @@ CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE ON chunks BEGIN
 END;
 """
 
+# Triggers update generations in the same transaction as the indexed rows.
+# Random tokens also distinguish a rebuilt database from its predecessor.
+VECTOR_CACHE_SCHEMA_SQL = """
+INSERT OR IGNORE INTO meta(key, value) VALUES
+    ('vector_generation', hex(randomblob(16))),
+    ('vector_filter_generation', hex(randomblob(16)));
+
+CREATE TRIGGER IF NOT EXISTS chunks_vector_insert AFTER INSERT ON chunks
+WHEN new.embedding IS NOT NULL BEGIN
+    UPDATE meta SET value = hex(randomblob(16)) WHERE key = 'vector_generation';
+END;
+
+CREATE TRIGGER IF NOT EXISTS chunks_vector_delete AFTER DELETE ON chunks
+WHEN old.embedding IS NOT NULL BEGIN
+    UPDATE meta SET value = hex(randomblob(16)) WHERE key = 'vector_generation';
+END;
+
+CREATE TRIGGER IF NOT EXISTS chunks_vector_update AFTER UPDATE ON chunks
+WHEN old.embedding IS NOT new.embedding OR (old.id != new.id AND new.embedding IS NOT NULL) BEGIN
+    UPDATE meta SET value = hex(randomblob(16)) WHERE key = 'vector_generation';
+END;
+
+CREATE TRIGGER IF NOT EXISTS chunks_vector_filter_update
+AFTER UPDATE OF source_type, conversation_uuid, created_at ON chunks
+WHEN new.embedding IS NOT NULL AND (
+    old.source_type != new.source_type OR old.conversation_uuid != new.conversation_uuid
+    OR old.created_at != new.created_at
+) BEGIN
+    UPDATE meta SET value = hex(randomblob(16)) WHERE key = 'vector_filter_generation';
+END;
+"""
+
 
 def refresh_meta_stats(conn: sqlite3.Connection) -> dict[str, Any]:
     stats = {
@@ -208,6 +237,7 @@ def refresh_meta_stats(conn: sqlite3.Connection) -> dict[str, Any]:
 
 
 def init_db(conn: sqlite3.Connection, preserve_notes: bool = True) -> list[dict[str, Any]]:
+    """Recreate the schema inside the transaction that will publish the rebuilt index."""
     saved_notes: list[dict[str, Any]] = []
     if preserve_notes:
         try:
@@ -219,6 +249,9 @@ def init_db(conn: sqlite3.Connection, preserve_notes: bool = True) -> list[dict[
 
     conn.executescript(
         """
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        BEGIN IMMEDIATE;
         DROP TRIGGER IF EXISTS chunks_ai;
         DROP TRIGGER IF EXISTS chunks_ad;
         DROP TRIGGER IF EXISTS chunks_au;
@@ -232,8 +265,9 @@ def init_db(conn: sqlite3.Connection, preserve_notes: bool = True) -> list[dict[
         DROP TABLE IF EXISTS memory_notes;
         DROP TABLE IF EXISTS meta;
         """
+        + SCHEMA_SQL
+        + VECTOR_CACHE_SCHEMA_SQL
     )
-    conn.executescript(SCHEMA_SQL)
     return saved_notes
 
 

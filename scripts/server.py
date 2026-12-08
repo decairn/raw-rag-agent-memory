@@ -394,8 +394,6 @@ def sync_local_conversations(
         quiet=True,
         model_cache_dir=MODEL_CACHE_DIR,
     )
-    if res.get("synced_count", 0) > 0:
-        store.invalidate_vector_cache()
     return _dump(_attach_guard(res))
 
 

@@ -7,8 +7,10 @@ import os
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -21,6 +23,104 @@ from install_scheduler import scheduler_identifiers
 from search import MemoryStore
 from server import check_global_rule_guard
 from sync_local_agents import sync_local_agents
+
+
+def test_vector_cache_survives_noop_sync_and_reloads_after_indexing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class SyntheticEmbedder:
+        def __init__(self, **kwargs):
+            pass
+
+        def embed_passages(self, passages, **kwargs):
+            return np.tile(np.array([1, 0], dtype=np.float32), (len(passages), 1))
+
+        def embed_query(self, query):
+            return np.array([1, 0], dtype=np.float32)
+
+    monkeypatch.setattr("sync_local_agents.EmbeddingEngine", SyntheticEmbedder)
+    db_path = tmp_path / "memory.db"
+    build_database(db_path=db_path, init_empty=True, skip_embeddings=True)
+    agy_dir, _, _ = _setup_synthetic_local_agents(tmp_path / "agents")
+    store = MemoryStore(db_path=db_path)
+    monkeypatch.setattr(store, "_get_embedder", SyntheticEmbedder)
+
+    def sync():
+        return sync_local_agents(
+            db_path=db_path, platforms="antigravity", antigravity_dir=agy_dir, quiet=True
+        )
+
+    with closing(sqlite3.connect(db_path)) as writer:
+        empty = store._ensure_vector_cache()
+        assert sync()["synced_count"] == 1
+        warm = store._ensure_vector_cache()
+        assert warm.matrix is not empty.matrix
+        assert warm.matrix.shape == (len(warm.ids), 2) and len(warm.ids) > 0
+
+        assert sync()["skipped_unchanged"] == 1
+        assert store._ensure_vector_cache() is warm
+
+        chunk_id = int(warm.ids[0])
+        writer.execute("UPDATE chunks SET embedding = embedding WHERE id = ?", (chunk_id,))
+        writer.commit()
+        assert store._ensure_vector_cache() is warm
+
+        writer.execute("UPDATE chunks SET created_at = '2040-01-01' WHERE id = ?", (chunk_id,))
+        writer.commit()
+        result = store.search_memory(
+            "query", mode="semantic", date_from="2040-01-01", rerank=False, expand_turns=False
+        )
+        assert len(result["results"]) == 1
+        assert result["results"][0]["created_at"] == "2040-01-01"
+        assert store._ensure_vector_cache().matrix is warm.matrix
+
+        replacement = np.array([0, 1], dtype=np.float32).tobytes()
+        writer.execute("UPDATE chunks SET embedding = ? WHERE id = ?", (replacement, chunk_id))
+        assert store._ensure_vector_cache().matrix is warm.matrix
+        writer.rollback()
+        assert store._ensure_vector_cache().matrix is warm.matrix
+
+        writer.execute("UPDATE chunks SET embedding = ? WHERE id = ?", (replacement, chunk_id))
+        writer.commit()
+        updated = store._ensure_vector_cache().matrix
+        assert updated is not warm.matrix
+        np.testing.assert_array_equal(updated[0], [0, 1])
+
+        writer.execute("DELETE FROM chunks WHERE id = ?", (chunk_id,))
+        writer.commit()
+        assert chunk_id not in store._ensure_vector_cache().ids
+
+
+def test_vector_cache_migrates_existing_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db_path = tmp_path / "memory.db"
+    build_database(db_path=db_path, init_empty=True, skip_embeddings=True)
+    with closing(sqlite3.connect(db_path)) as writer:
+        writer.executescript("""
+            DROP TRIGGER chunks_vector_insert;
+            DROP TRIGGER chunks_vector_delete;
+            DROP TRIGGER chunks_vector_update;
+            DROP TRIGGER chunks_vector_filter_update;
+            DELETE FROM meta WHERE key IN ('vector_generation', 'vector_filter_generation');
+            INSERT INTO chunks(source_type, text, embedding) VALUES ('message', 'legacy', X'0000803F');
+        """)
+        store = MemoryStore(db_path=db_path)
+        warm = store._ensure_vector_cache()
+        np.testing.assert_array_equal(warm.matrix, [[1]])
+        writer.execute("INSERT INTO meta VALUES ('last_local_sync', 'new')")
+        writer.commit()
+        assert store._ensure_vector_cache() is warm
+
+        def fail_rebuild(*args):
+            raise RuntimeError("rebuild failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr("ingest.restore_memory_notes", fail_rebuild)
+            with pytest.raises(RuntimeError, match="rebuild failed"):
+                build_database(db_path=db_path, init_empty=True, skip_embeddings=True)
+        assert store._ensure_vector_cache() is warm
+
+        build_database(db_path=db_path, init_empty=True, skip_embeddings=True)
+        assert store._ensure_vector_cache().matrix.shape == (0, 0)
 
 
 def _write_synthetic_export(export_dir: Path) -> Path:
