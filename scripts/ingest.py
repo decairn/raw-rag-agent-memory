@@ -247,11 +247,33 @@ def init_db(conn: sqlite3.Connection, preserve_notes: bool = True) -> list[dict[
         except sqlite3.OperationalError:
             saved_notes = []
 
+    existing_tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    history_tables = {"conversations", "messages", "attachments", "extracted_artifacts", "chunks", "meta"}
+    snapshot_sql = ""
+    if history_tables <= existing_tables:
+        snapshot_sql = """
+        CREATE TEMP TABLE preserved_ids AS
+            SELECT uuid FROM conversations
+            WHERE summary LIKE 'antigravity conversation |%'
+               OR summary LIKE 'claude-code conversation |%'
+               OR summary LIKE 'codex conversation |%'
+               OR summary = 'Imported from rescued session HAR + companion transcript';
+        CREATE TEMP TABLE preserved_conversations AS SELECT * FROM conversations WHERE uuid IN (SELECT uuid FROM preserved_ids);
+        CREATE TEMP TABLE preserved_messages AS SELECT * FROM messages WHERE conversation_uuid IN (SELECT uuid FROM preserved_ids);
+        CREATE TEMP TABLE preserved_attachments AS SELECT * FROM attachments WHERE conversation_uuid IN (SELECT uuid FROM preserved_ids);
+        CREATE TEMP TABLE preserved_artifacts AS SELECT * FROM extracted_artifacts WHERE conversation_uuid IN (SELECT uuid FROM preserved_ids);
+        CREATE TEMP TABLE preserved_chunks AS SELECT * FROM chunks WHERE conversation_uuid IN (SELECT uuid FROM preserved_ids);
+        CREATE TEMP TABLE preserved_meta AS SELECT * FROM meta WHERE key IN ('local_agents_sync_state', 'last_local_sync');
+        """
+
     conn.executescript(
         """
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
         BEGIN IMMEDIATE;
+        """
+        + snapshot_sql
+        + """
         DROP TRIGGER IF EXISTS chunks_ai;
         DROP TRIGGER IF EXISTS chunks_ad;
         DROP TRIGGER IF EXISTS chunks_au;
@@ -269,6 +291,40 @@ def init_db(conn: sqlite3.Connection, preserve_notes: bool = True) -> list[dict[
         + VECTOR_CACHE_SCHEMA_SQL
     )
     return saved_notes
+
+
+def restore_preserved_history(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Restore locally owned conversations and return their chunks for fresh indexing."""
+    if not conn.execute("SELECT 1 FROM sqlite_temp_master WHERE name = 'preserved_ids'").fetchone():
+        return []
+    conn.execute("CREATE TEMP TABLE restore_ids AS SELECT uuid FROM preserved_ids WHERE uuid NOT IN (SELECT uuid FROM conversations)")
+    conn.execute("INSERT INTO conversations SELECT * FROM preserved_conversations WHERE uuid IN (SELECT uuid FROM restore_ids)")
+    conn.execute("INSERT INTO messages SELECT * FROM preserved_messages WHERE conversation_uuid IN (SELECT uuid FROM restore_ids)")
+    attachment_offset = conn.execute("SELECT COALESCE(MAX(id), 0) FROM attachments").fetchone()[0]
+    artifact_offset = conn.execute("SELECT COALESCE(MAX(id), 0) FROM extracted_artifacts").fetchone()[0]
+    conn.execute("""
+        INSERT INTO attachments
+        SELECT id + ?, conversation_uuid, message_uuid, seq_index, file_name, file_type, file_size, extracted_content
+        FROM preserved_attachments WHERE conversation_uuid IN (SELECT uuid FROM restore_ids)
+    """, (attachment_offset,))
+    conn.execute("""
+        INSERT INTO extracted_artifacts
+        SELECT id + ?, conversation_uuid, message_uuid, tool_name, title, file_path, content, char_len, created_at
+        FROM preserved_artifacts WHERE conversation_uuid IN (SELECT uuid FROM restore_ids)
+    """, (artifact_offset,))
+    conn.execute("INSERT OR REPLACE INTO meta SELECT * FROM preserved_meta")
+
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute("SELECT * FROM preserved_chunks WHERE conversation_uuid IN (SELECT uuid FROM restore_ids) ORDER BY id").fetchall()
+    chunks = []
+    for row in rows:
+        chunk = dict(row)
+        if chunk["source_type"] == "attachment":
+            chunk["source_id"] = str(int(chunk["source_id"]) + attachment_offset)
+        elif chunk["source_type"] == "extracted_artifact":
+            chunk["source_id"] = str(int(chunk["source_id"]) + artifact_offset)
+        chunks.append(chunk)
+    return chunks
 
 
 def ingest_claude_exports(
@@ -682,8 +738,9 @@ def build_database(
                 conversations_zip=base / "conversations-000.zip",
             )
 
+        history_chunks = restore_preserved_history(conn)
         note_chunks = restore_memory_notes(conn, saved_notes)
-        all_chunks = export_chunks + conv_chunks + note_chunks
+        all_chunks = export_chunks + conv_chunks + history_chunks + note_chunks
 
         fts_tokens_list = [tokenize_for_fts(c["text"]) for c in all_chunks]
         embeddings_blobs: list[bytes | None] = [None] * len(all_chunks)

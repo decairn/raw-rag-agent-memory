@@ -77,6 +77,8 @@ Then simply tell your agent:
 
 If you also have a Claude web data export folder, tell the agent its path and it will ingest your entire archive automatically (and even detect any missing Claude Session chats so you can rescue them with the included zero-plugin HAR guide).
 
+Rebuilding from a new export keeps local agent conversations, rescued HAR sessions, and memory notes already stored in the database. Their search chunks are rebuilt with the selected embedding model. A failed rebuild leaves committed database contents intact. `--reset-notes` removes notes on a successful rebuild.
+
 ---
 
 ## Exposed MCP Tools (13)
