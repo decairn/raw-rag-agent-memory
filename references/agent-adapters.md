@@ -89,6 +89,14 @@ Pass `--platforms antigravity`, `--platforms claude-code`, `--platforms codex`,
 or comma-separated combinations (e.g. `--platforms antigravity,codex`) if you
 only want to sync specific tools.
 
+Sync keeps a stable leading message prefix on append. When an earlier turn
+changes, it rebuilds the affected rows but reuses vectors for chunks whose
+full embedding input is unchanged, including later turns and artifacts.
+`--force` recomputes the vectors. Chunk preparation runs before a short SQLite
+write transaction; the transcript rows, search chunks, and sync state publish
+together. If the embedding index is rebuilt during preparation, sync stops and
+can be retried against the new index.
+
 ---
 
 ## 4. Isolated Instance Mode (Running Multiple Installations Side-by-Side)

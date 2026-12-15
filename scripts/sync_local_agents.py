@@ -426,6 +426,60 @@ def parse_codex_item(item: dict[str, Any]) -> tuple[list[dict[str, Any]], list[d
 # ======================================================================
 
 
+def _message_chunk_texts(name: str, message: dict[str, Any]) -> list[str]:
+    body = (message["text_clean"][:MAX_MSG_INDEX_CHARS]
+            if MAX_MSG_INDEX_CHARS > 0 else message["text_clean"])
+    if not body:
+        return []
+    prefix = f"[{name}] ({message['created_at'][:10]}, {message['sender']}): "
+    return [prefix + piece for piece in chunk_text(body, max_chars=800, overlap=120)]
+
+
+def _artifact_chunk_texts(name: str, artifact: dict[str, Any]) -> list[str]:
+    body = (artifact["content"][:MAX_ARTIFACT_INDEX_CHARS]
+            if MAX_ARTIFACT_INDEX_CHARS > 0 else artifact["content"])
+    prefix = f"[{name} | Artifact: {artifact['title']}] ({artifact['created_at'][:10]}): "
+    return [prefix + piece for piece in chunk_text(body, max_chars=850, overlap=120)]
+
+
+def _embedding_inputs(item: dict[str, Any], messages: list[dict[str, Any]],
+                      artifacts: list[dict[str, Any]]) -> list[str]:
+    """Return the exact text that the chunk writer will index and embed."""
+    name = _display_name(item, messages)
+    return ([text for message in messages for text in _message_chunk_texts(name, message)]
+            + [text for artifact in artifacts for text in _artifact_chunk_texts(name, artifact)])
+
+
+def _display_name(item: dict[str, Any], messages: list[dict[str, Any]]) -> str:
+    raw_title = (item.get("title") or "").strip()
+    if not raw_title:
+        first_h = next((m["text_clean"] for m in messages if m["sender"] == "human"), "")
+        raw_title = first_h.splitlines()[0][:55].strip() if first_h else f"{item['prefix']} {item['conv_id'][:8]}"
+    return f"[{item['prefix']}:{item['workspace']}] {raw_title}"
+
+
+def _prepare_embeddings(conn: sqlite3.Connection, embedder: EmbeddingEngine,
+                        item: dict[str, Any], messages: list[dict[str, Any]],
+                        artifacts: list[dict[str, Any]], force: bool) -> dict[str, bytes]:
+    inputs = _embedding_inputs(item, messages, artifacts)
+    blobs: dict[str, bytes] = {}
+    if not force:
+        needed = set(inputs)
+        for text, blob in conn.execute(
+            "SELECT text, embedding FROM chunks WHERE conversation_uuid = ? "
+            "AND source_type IN ('message', 'extracted_artifact') AND embedding IS NOT NULL",
+            (item["conv_id"],),
+        ):
+            if text in needed:
+                blobs[text] = blob
+    missing = list(dict.fromkeys(text for text in inputs if text not in blobs))
+    for start in range(0, len(missing), 128):
+        batch = missing[start:start + 128]
+        matrix = embedder.embed_passages(batch, batch_size=64)
+        blobs.update((text, matrix[index].tobytes()) for index, text in enumerate(batch))
+    return blobs
+
+
 def upsert_synced_conversation(
     conn: sqlite3.Connection,
     embedder: EmbeddingEngine,
@@ -433,17 +487,13 @@ def upsert_synced_conversation(
     messages: list[dict[str, Any]],
     artifacts: list[dict[str, Any]],
     force: bool = False,
+    prepared_embeddings: dict[str, bytes] | None = None,
 ) -> dict[str, Any]:
     conv_id = item["conv_id"]
     short_id = conv_id[:8]
     prefix_tag = item["prefix"]
     ws = item["workspace"]
-    raw_title = (item.get("title") or "").strip()
-    if not raw_title:
-        first_h = next((m["text_clean"] for m in messages if m["sender"] == "human"), "")
-        raw_title = first_h.splitlines()[0][:55].strip() if first_h else f"{prefix_tag} {short_id}"
-
-    display_name = f"[{prefix_tag}:{ws}] {raw_title}"
+    display_name = _display_name(item, messages)
     summary = f"{item['platform']} conversation | workspace={ws} | id={conv_id}"
     created_at = next((m["created_at"] for m in messages if m["created_at"]), datetime.now(timezone.utc).isoformat())
     updated_at = next((m["created_at"] for m in reversed(messages) if m["created_at"]), created_at)
@@ -457,7 +507,7 @@ def upsert_synced_conversation(
     if not force and existing_conv is not None and existing_conv[0] == display_name:
         existing_msgs = conn.execute(
             """
-            SELECT uuid, seq_index, sender, text_clean
+            SELECT uuid, seq_index, sender, text_clean, created_at, thinking, tool_summary
             FROM messages
             WHERE conversation_uuid = ?
             ORDER BY seq_index
@@ -470,6 +520,9 @@ def upsert_synced_conversation(
                 and old_row[1] == prefix_len
                 and old_row[2] == new_m["sender"]
                 and old_row[3] == new_m["text_clean"]
+                and old_row[4] == new_m["created_at"]
+                and old_row[5] == new_m["thinking"]
+                and old_row[6] == json.dumps(new_m["tool_summary"], ensure_ascii=False)
             ):
                 prefix_len += 1
             else:
@@ -510,15 +563,17 @@ def upsert_synced_conversation(
         )
         existing_arts = conn.execute(
             """
-            SELECT file_path, title, content
+            SELECT file_path, title, content, tool_name, created_at, message_uuid
             FROM extracted_artifacts
             WHERE conversation_uuid = ?
             ORDER BY id
             """,
             (conv_id,),
         ).fetchall()
-        new_art_sig = [(a["file_path"], a["title"], a["content"]) for a in artifacts]
-        old_art_sig = [(r[0], r[1], r[2]) for r in existing_arts]
+        anchor_uuid = messages[0]["uuid"] if messages else f"{prefix_tag.lower()}-{conv_id}-art"
+        new_art_sig = [(a["file_path"], a["title"], a["content"], a["tool_name"],
+                        a["created_at"], anchor_uuid) for a in artifacts]
+        old_art_sig = [tuple(r) for r in existing_arts]
         rebuild_artifacts = new_art_sig != old_art_sig
         if rebuild_artifacts:
             conn.execute(
@@ -584,28 +639,21 @@ def upsert_synced_conversation(
                 json.dumps(m["tool_summary"], ensure_ascii=False),
             ),
         )
-        txt_idx = (
-            m["text_clean"][:MAX_MSG_INDEX_CHARS]
-            if MAX_MSG_INDEX_CHARS > 0
-            else m["text_clean"]
-        )
-        if txt_idx:
-            prefix = f"[{display_name}] ({m['created_at'][:10]}, {m['sender']}): "
-            for piece in chunk_text(txt_idx, max_chars=800, overlap=120):
-                chunk_rows.append(
-                    {
-                        "source_type": "message",
-                        "source_id": m["uuid"],
-                        "conversation_uuid": conv_id,
-                        "conversation_name": display_name,
-                        "message_uuid": m["uuid"],
-                        "message_index": turn_idx,
-                        "sender": m["sender"],
-                        "created_at": m["created_at"],
-                        "title": display_name,
-                        "text": f"{prefix}{piece}",
-                    }
-                )
+        for text in _message_chunk_texts(display_name, m):
+            chunk_rows.append(
+                {
+                    "source_type": "message",
+                    "source_id": m["uuid"],
+                    "conversation_uuid": conv_id,
+                    "conversation_name": display_name,
+                    "message_uuid": m["uuid"],
+                    "message_index": turn_idx,
+                    "sender": m["sender"],
+                    "created_at": m["created_at"],
+                    "title": display_name,
+                    "text": text,
+                }
+            )
 
     if rebuild_artifacts:
         anchor_uuid = messages[0]["uuid"] if messages else f"{prefix_tag.lower()}-{conv_id}-art"
@@ -630,13 +678,7 @@ def upsert_synced_conversation(
                 ),
             )
             eart_id = str(cur.lastrowid)
-            prefix = f"[{display_name} | Artifact: {art['title']}] ({art['created_at'][:10]}): "
-            art_idx = (
-                body[:MAX_ARTIFACT_INDEX_CHARS]
-                if MAX_ARTIFACT_INDEX_CHARS > 0
-                else body
-            )
-            for piece in chunk_text(art_idx, max_chars=850, overlap=120):
+            for text in _artifact_chunk_texts(display_name, art):
                 chunk_rows.append(
                     {
                         "source_type": "extracted_artifact",
@@ -648,18 +690,21 @@ def upsert_synced_conversation(
                         "sender": "assistant",
                         "created_at": art["created_at"],
                         "title": f"{display_name} — {art['title']}",
-                        "text": f"{prefix}{piece}",
+                        "text": text,
                     }
                 )
 
     if chunk_rows:
         fts_list = [tokenize_for_fts(c["text"]) for c in chunk_rows]
         blobs: list[bytes] = []
-        for start in range(0, len(chunk_rows), 128):
-            end = min(start + 128, len(chunk_rows))
-            mat = embedder.embed_passages([c["text"] for c in chunk_rows[start:end]], batch_size=64)
-            for i in range(end - start):
-                blobs.append(mat[i].tobytes())
+        if prepared_embeddings is not None:
+            blobs = [prepared_embeddings[c["text"]] for c in chunk_rows]
+        else:
+            for start in range(0, len(chunk_rows), 128):
+                end = min(start + 128, len(chunk_rows))
+                mat = embedder.embed_passages([c["text"] for c in chunk_rows[start:end]], batch_size=64)
+                for i in range(end - start):
+                    blobs.append(mat[i].tobytes())
         conn.executemany(
             """
             INSERT INTO chunks(
@@ -755,14 +800,16 @@ def sync_local_agents(
             ).fetchone()
             sync_state: dict[str, Any] = json.loads(state_row[0]) if state_row else {}
 
-            model_row = conn.execute(
-                "SELECT value FROM meta WHERE key = 'embedding_model'"
-            ).fetchone()
-            model_name = model_row[0] if model_row else DEFAULT_EMBED_MODEL
+            index_meta = dict(conn.execute(
+                "SELECT key, value FROM meta WHERE key IN ('embedding_model', 'embedding_dim', 'built_at')"
+            ))
+            model_name = index_meta.get("embedding_model", DEFAULT_EMBED_MODEL)
             embedder: EmbeddingEngine | None = None
 
             synced: list[dict[str, Any]] = []
             skipped_unchanged = 0
+            pending: list[tuple[dict[str, Any], list[dict[str, Any]],
+                                list[dict[str, Any]], dict[str, bytes]]] = []
 
             parsers = {
                 "antigravity": parse_antigravity_item,
@@ -787,10 +834,21 @@ def sync_local_agents(
                         model_name=model_name, cache_dir=model_cache_dir
                     )
 
-                res = upsert_synced_conversation(
-                    conn, embedder, item, messages, artifacts, force=force
-                )
+                prepared = _prepare_embeddings(conn, embedder, item, messages, artifacts, force)
+                pending.append((item, messages, artifacts, prepared))
                 sync_state[cid] = sig
+
+            conn.execute("BEGIN IMMEDIATE")
+            current_meta = dict(conn.execute(
+                "SELECT key, value FROM meta WHERE key IN ('embedding_model', 'embedding_dim', 'built_at')"
+            ))
+            if current_meta != index_meta:
+                raise RuntimeError("Embedding index changed while transcript vectors were prepared; retry sync")
+            for item, messages, artifacts, prepared in pending:
+                res = upsert_synced_conversation(
+                    conn, embedder, item, messages, artifacts, force=force,
+                    prepared_embeddings=prepared,
+                )
                 synced.append(res)
                 if not quiet:
                     print(
