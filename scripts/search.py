@@ -342,37 +342,46 @@ class MemoryStore:
         if mode in ("hybrid", "keyword"):
             fts_q = build_fts_query(query)
             if fts_q:
+                scope_clauses: list[str] = []
+                scope_params: list[Any] = [fts_q]
+                if conv_uuid_filter:
+                    scope_clauses.append("c.conversation_uuid = ?")
+                    scope_params.append(conv_uuid_filter)
+                if allowed_sources is not None:
+                    if allowed_sources:
+                        placeholders = ",".join("?" for _ in allowed_sources)
+                        scope_clauses.append(f"c.source_type IN ({placeholders})")
+                        scope_params.extend(sorted(allowed_sources))
+                    else:
+                        scope_clauses.append("0")
+                if date_from:
+                    scope_clauses.append("(c.created_at = '' OR c.created_at >= ?)")
+                    scope_params.append(date_from)
+                if date_to_end:
+                    scope_clauses.append("(c.created_at = '' OR c.created_at <= ?)")
+                    scope_params.append(date_to_end)
+                scope_sql = "".join(f" AND {clause}" for clause in scope_clauses)
                 with self._connect() as conn:
                     try:
                         rows = conn.execute(
-                            """
-                            SELECT c.id, c.source_type, c.conversation_uuid, c.created_at,
+                            f"""
+                            SELECT c.id,
                                    bm25(chunks_fts, 3.0, 2.0, 1.0) AS rank_score
                             FROM chunks_fts
                             JOIN chunks c ON c.id = chunks_fts.rowid
-                            WHERE chunks_fts MATCH ?
+                            WHERE chunks_fts MATCH ?{scope_sql}
                             ORDER BY rank_score
                             LIMIT ?
                             """,
-                            (fts_q, candidate_k * 3),
+                            (*scope_params, candidate_k),
                         ).fetchall()
                     except sqlite3.OperationalError:
                         rows = []
 
-                rank_pos = 0
-                for r in rows:
-                    if not passes_filters(
-                        r["source_type"] or "",
-                        r["conversation_uuid"] or "",
-                        r["created_at"] or "",
-                    ):
-                        continue
-                    rank_pos += 1
+                for rank_pos, r in enumerate(rows, start=1):
                     cid = int(r["id"])
                     kw_ranks[cid] = rank_pos
                     kw_scores[cid] = float(-r["rank_score"])
-                    if rank_pos >= candidate_k:
-                        break
 
         # 2. Semantic vector leg
         sem_ranks: dict[int, int] = {}

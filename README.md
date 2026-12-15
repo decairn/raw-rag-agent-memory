@@ -89,6 +89,8 @@ If you also have a Claude web data export folder, tell the agent its path and it
 | **Living Memory** | `add_memory_note`, `list_memory_notes`, `delete_memory_note` |
 | **Sync & Diagnostics** | `sync_local_conversations`, `get_memory_stats` |
 
+In keyword search, conversation, source, attachment, and date filters narrow matches before the ranked candidate limit is applied.
+
 ---
 
 ## Resource Footprint
