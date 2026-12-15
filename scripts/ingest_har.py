@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -27,7 +28,7 @@ from config import (
     MODEL_CACHE_DIR,
 )
 from embeddings import EmbeddingEngine
-from ingest import refresh_meta_stats
+from ingest import ensure_private_file, refresh_meta_stats
 from text_utils import chunk_text, tokenize_for_fts
 
 NORMALIZED_DIR = DATA_DIR / "supplement_normalized"
@@ -201,30 +202,19 @@ def events_to_messages_and_artifacts(
 
             clean_text = "\n\n".join(text_parts).strip()
             thinking_text = "\n\n".join(thinking_parts).strip()
-            if not clean_text and not thinking_text:
+            if not clean_text and not thinking_text and not tool_summaries:
                 continue
-            if (
-                messages
-                and messages[-1]["sender"] == "assistant"
-                and (not clean_text or len(messages[-1]["text_clean"]) < 25_000)
-            ):
-                if clean_text:
-                    messages[-1]["text_clean"] = f"{messages[-1]['text_clean']}\n\n{clean_text}".strip()
-                if thinking_text:
-                    messages[-1]["thinking"] = f"{messages[-1]['thinking']}\n\n{thinking_text}".strip()
-                messages[-1]["tool_summary"].extend(tool_summaries)
-            else:
-                messages.append(
-                    {
-                        "uuid": ev_id,
-                        "sender": "assistant",
-                        "created_at": created_at,
-                        "text_clean": clean_text,
-                        "thinking": thinking_text,
-                        "tool_summary": tool_summaries,
-                        "seq_num": seq,
-                    }
-                )
+            messages.append(
+                {
+                    "uuid": ev_id,
+                    "sender": "assistant",
+                    "created_at": created_at,
+                    "text_clean": clean_text,
+                    "thinking": thinking_text,
+                    "tool_summary": tool_summaries,
+                    "seq_num": seq,
+                }
+            )
 
     return messages, list(artifacts_map.values())
 
@@ -237,6 +227,10 @@ def merge_supplement_chat(
     txt_paths: list[Path],
     model_cache_dir: Path = MODEL_CACHE_DIR,
 ) -> dict[str, Any]:
+    try:
+        conv_uuid = str(uuid_mod.UUID(conv_uuid))
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise ValueError("Conversation ID must be a valid UUID") from exc
     short_id = conv_uuid[:8]
     events = parse_har_events(har_paths)
     messages, artifacts = events_to_messages_and_artifacts(events, conv_uuid)
@@ -276,38 +270,45 @@ def merge_supplement_chat(
     updated_at = next((m["created_at"] for m in reversed(messages) if m["created_at"]), created_at)
 
     norm_dir = Path(db_path).resolve().parent / "supplement_normalized"
-    norm_dir.mkdir(parents=True, exist_ok=True)
+    norm_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name != "nt":
+        norm_dir.chmod(0o700)
     safe_name = re.sub(r"[^\w\-\u4e00-\u9fff]+", "_", name).strip("_") or short_id
     norm_path = norm_dir / f"{short_id}_{safe_name}.json"
-    norm_path.write_text(
-        json.dumps(
-            {
-                "uuid": conv_uuid,
-                "name": name,
-                "created_at": created_at,
-                "updated_at": updated_at,
-                "message_count": len(messages),
-                "messages": messages,
-                "companion_transcripts": [a["file_name"] for a in txt_attachments],
-                "artifact_count": len(artifacts),
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
+    sidecar = json.dumps(
+        {
+            "uuid": conv_uuid,
+            "name": name,
+            "created_at": created_at,
+            "updated_at": updated_at,
+            "message_count": len(messages),
+            "messages": messages,
+            "companion_transcripts": [a["file_name"] for a in txt_attachments],
+            "artifact_count": len(artifacts),
+        },
+        ensure_ascii=False,
+        indent=2,
     )
+    fd = os.open(norm_path, os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        else:
+            norm_path.chmod(0o600)
+        os.ftruncate(fd, 0)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
+            f.write(sidecar)
+    finally:
+        if fd != -1:
+            os.close(fd)
 
+    ensure_private_file(Path(db_path))
     conn = sqlite3.connect(str(db_path), timeout=30.0)
     try:
         model_row = conn.execute("SELECT value FROM meta WHERE key = 'embedding_model'").fetchone()
         model_name = model_row[0] if model_row else DEFAULT_EMBED_MODEL
         embedder = EmbeddingEngine(model_name=model_name, cache_dir=model_cache_dir)
-
-        conn.execute("DELETE FROM chunks WHERE conversation_uuid = ?", (conv_uuid,))
-        conn.execute("DELETE FROM attachments WHERE conversation_uuid = ?", (conv_uuid,))
-        conn.execute("DELETE FROM extracted_artifacts WHERE conversation_uuid = ?", (conv_uuid,))
-        conn.execute("DELETE FROM messages WHERE conversation_uuid = ?", (conv_uuid,))
-        conn.execute("DELETE FROM conversations WHERE uuid = ?", (conv_uuid,))
 
         total_text_chars = sum(len(m["text_clean"]) for m in messages)
         conn.execute(
@@ -317,6 +318,7 @@ def merge_supplement_chat(
                 message_count, main_branch_count, has_branches,
                 total_text_chars, attachment_count, artifact_count
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+            ON CONFLICT(uuid) DO NOTHING
             """,
             (
                 conv_uuid,
@@ -334,8 +336,14 @@ def merge_supplement_chat(
         )
 
         chunk_rows: list[dict[str, Any]] = []
-        for idx, m in enumerate(messages):
-            turn_idx = idx + 1
+        existing_uuids = {row[0] for row in conn.execute(
+            "SELECT uuid FROM messages WHERE conversation_uuid = ?", (conv_uuid,)
+        )}
+        for m in messages:
+            if m["uuid"] in existing_uuids:
+                continue
+            existing_uuids.add(m["uuid"])
+            turn_idx = m["seq_num"]
             conn.execute(
                 """
                 INSERT INTO messages(
@@ -347,7 +355,7 @@ def merge_supplement_chat(
                 (
                     m["uuid"],
                     conv_uuid,
-                    idx,
+                    turn_idx,
                     turn_idx,
                     m["sender"],
                     m["created_at"],
@@ -380,8 +388,17 @@ def merge_supplement_chat(
                         }
                     )
 
-        first_msg_uuid = messages[0]["uuid"]
+        # A partial import may begin in the middle of a conversation.
+        first_msg_uuid = conn.execute(
+            "SELECT uuid FROM messages WHERE conversation_uuid = ? ORDER BY created_at, seq_index, id LIMIT 1",
+            (conv_uuid,),
+        ).fetchone()[0]
         for att in txt_attachments:
+            if conn.execute(
+                "SELECT 1 FROM attachments WHERE conversation_uuid = ? AND file_name = ? AND extracted_content = ?",
+                (conv_uuid, att["file_name"], att["extracted_content"]),
+            ).fetchone():
+                continue
             cur = conn.execute(
                 """
                 INSERT INTO attachments(
@@ -418,6 +435,13 @@ def merge_supplement_chat(
 
         for art in artifacts:
             body = art["content"]
+            if conn.execute(
+                """SELECT 1 FROM extracted_artifacts
+                   WHERE conversation_uuid = ? AND message_uuid = ? AND tool_name = ?
+                     AND file_path = ? AND content = ?""",
+                (conv_uuid, art["message_uuid"], art["tool_name"], art["file_path"], body),
+            ).fetchone():
+                continue
             cur = conn.execute(
                 """
                 INSERT INTO extracted_artifacts(
@@ -456,6 +480,27 @@ def merge_supplement_chat(
                         }
                     )
 
+        # Reorder recovered turns when an earlier page arrives after a later one.
+        ordered = conn.execute(
+            "SELECT uuid FROM messages WHERE conversation_uuid = ? AND is_main_branch = 1 ORDER BY created_at, seq_index, id",
+            (conv_uuid,),
+        ).fetchall()
+        for idx, (message_uuid,) in enumerate(ordered):
+            conn.execute(
+                """UPDATE messages SET seq_index = ?, main_turn_index = ?
+                   WHERE uuid = ? AND (seq_index != ? OR main_turn_index IS NOT ?)""",
+                (idx, idx + 1, message_uuid, idx, idx + 1),
+            )
+            conn.execute(
+                """UPDATE chunks SET message_index = ? WHERE conversation_uuid = ?
+                   AND message_uuid = ? AND source_type = 'message' AND message_index IS NOT ?""",
+                (idx + 1, conv_uuid, message_uuid, idx + 1),
+            )
+        message_indices = {row[0]: idx + 1 for idx, row in enumerate(ordered)}
+        for chunk in chunk_rows:
+            if chunk["source_type"] == "message":
+                chunk["message_index"] = message_indices[chunk["message_uuid"]]
+
         t0 = time.time()
         fts_list = [tokenize_for_fts(c["text"]) for c in chunk_rows]
         blobs: list[bytes] = []
@@ -491,6 +536,25 @@ def merge_supplement_chat(
                 for i, c in enumerate(chunk_rows)
             ],
         )
+        counts = conn.execute(
+            """SELECT COUNT(*), MIN(created_at), MAX(created_at), COALESCE(SUM(LENGTH(text_clean)), 0)
+               FROM messages WHERE conversation_uuid = ?""", (conv_uuid,)
+        ).fetchone()
+        attachment_count = conn.execute(
+            "SELECT COUNT(*) FROM attachments WHERE conversation_uuid = ?", (conv_uuid,)
+        ).fetchone()[0]
+        artifact_count = conn.execute(
+            "SELECT COUNT(*) FROM extracted_artifacts WHERE conversation_uuid = ?", (conv_uuid,)
+        ).fetchone()[0]
+        main_branch_count = conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE conversation_uuid = ? AND is_main_branch = 1", (conv_uuid,)
+        ).fetchone()[0]
+        conn.execute(
+            """UPDATE conversations SET message_count = ?, main_branch_count = ?,
+               created_at = ?, updated_at = ?, total_text_chars = ?, attachment_count = ?, artifact_count = ?
+               WHERE uuid = ?""",
+            (counts[0], main_branch_count, counts[1], counts[2], counts[3], attachment_count, artifact_count, conv_uuid),
+        )
         stats = refresh_meta_stats(conn)
         conn.commit()
     finally:
@@ -499,9 +563,9 @@ def merge_supplement_chat(
     return {
         "uuid": conv_uuid,
         "name": name,
-        "messages": len(messages),
-        "attachments": len(txt_attachments),
-        "artifacts": len(artifacts),
+        "messages": counts[0],
+        "attachments": attachment_count,
+        "artifacts": artifact_count,
         "chunks": len(chunk_rows),
         "elapsed_seconds": round(time.time() - t0, 2),
         "normalized_backup": str(norm_path),

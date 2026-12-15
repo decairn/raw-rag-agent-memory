@@ -27,7 +27,7 @@ export only data already loaded into your own logged-in Chrome tab:
 1. Open the missing conversation URL in Chrome.
 2. Open Chrome DevTools (`Option + Cmd + I` on macOS, `Ctrl + Shift + I` on Linux/Windows) and select the **Network** tab.
 3. Scroll upward smoothly until the top of the conversation loads (watch `events?limit=500&cursor=...` requests populate).
-   - *Tip for ultra-long chats (>100 MB)*: Chrome DevTools drops older response bodies once total Network buffer exceeds ~100 MB. If a chat has >20 pages, export HAR in 2–3 batches and click the Clear (`🚫`) icon between batches; `ingest_har.py` automatically deduplicates and merges multiple `.har` files by `sequence_num`.
+   - *Tip for ultra-long chats (>100 MB)*: Chrome DevTools drops older response bodies once total Network buffer exceeds ~100 MB. If a chat has >20 pages, export HAR in 2–3 batches and click the Clear (`🚫`) icon between batches; `ingest_har.py` deduplicates pages supplied together by `sequence_num` and preserves previously imported turns when later batches are imported separately.
 4. **Do not refresh.** Click the **Export HAR (sanitized)** (`↓`) icon (or right-click any request -> *Save all as HAR with content*) and save into `$MEMORY_HOME/supplements/`.
    - Sanitized HAR automatically strips `Cookie` and `Authorization` headers while keeping JSON response bodies intact.
 
@@ -38,6 +38,10 @@ export only data already loaded into your own logged-in Chrome tab:
    - Linux: `xclip -o -selection clipboard > "$MEMORY_HOME/supplements/<chat_title>_<short_id>.txt"`
 
 ### Step 3: Merge Incrementally into `memory.db`
+
+Pass the chat's UUID with `--uuid`; malformed identifiers are rejected before
+the normalized sidecar or database is opened.
+
 ```bash
 HF_HUB_OFFLINE=1 LOCAL_MEMORY_HOME="$MEMORY_HOME" \
 "$MEMORY_HOME/memory_mcp/.venv/bin/python" "$MEMORY_HOME/memory_mcp/ingest_har.py" \
@@ -47,8 +51,11 @@ HF_HUB_OFFLINE=1 LOCAL_MEMORY_HOME="$MEMORY_HOME" \
   --txt "$MEMORY_HOME/supplements/<chat_title>_<short_id>.txt"
 ```
 
-`ingest_har.py` merges all HAR pages by `sequence_num`, attaches the companion
-`.txt` transcript for 100% head/tail/gap coverage, saves a compact normalized
-JSON backup in `$MEMORY_HOME/data/supplement_normalized/`, embeds only the new
-chunks offline, and updates `memory.db` in place. After verifying zero text
-loss, the large raw `.har` files can be safely deleted.
+`ingest_har.py` merges the supplied HAR pages by `sequence_num`, retains turns,
+transcripts, artifacts, and search chunks from earlier imports of the same
+conversation, and embeds only new chunks offline. Repeating an import does not
+duplicate records. The normalized JSON file in
+`$MEMORY_HOME/data/supplement_normalized/` describes the latest supplied batch;
+keep the raw HAR files if you need a complete backup outside `memory.db`.
+On POSIX systems, the database and normalized sidecar use owner-only file
+permissions, and the sidecar directory uses owner-only directory permissions.

@@ -30,6 +30,8 @@ from text_utils import build_fts_query, chunk_text, tokenize_for_fts
 @dataclass(frozen=True)
 class VectorCache:
     generations: tuple[str, str] | None
+    model_name: str
+    embedding_dim: int
     ids: np.ndarray
     matrix: np.ndarray
     id_to_row: dict[int, int]
@@ -46,7 +48,7 @@ class MemoryStore:
     ) -> None:
         self.db_path = Path(db_path)
         self.model_cache_dir = Path(model_cache_dir)
-        self._embedder: EmbeddingEngine | None = None
+        self._embedder_binding: tuple[str, EmbeddingEngine] | None = None
         self._reranker: RerankEngine | None = None
         self._vector_cache: VectorCache | None = None
 
@@ -64,14 +66,14 @@ class MemoryStore:
             rows = conn.execute("SELECT key, value FROM meta").fetchall()
             return {r["key"]: r["value"] for r in rows}
 
-    def _get_embedder(self) -> EmbeddingEngine:
-        if self._embedder is None:
-            meta = self.get_meta()
-            model_name = meta.get("embedding_model") or DEFAULT_EMBED_MODEL
-            self._embedder = EmbeddingEngine(
-                model_name=model_name, cache_dir=self.model_cache_dir
-            )
-        return self._embedder
+    def _get_embedder(self, model_name: str | None = None) -> EmbeddingEngine:
+        model_name = model_name or self.get_meta().get("embedding_model") or DEFAULT_EMBED_MODEL
+        binding = self._embedder_binding
+        if binding is not None and binding[0] == model_name:
+            return binding[1]
+        engine = EmbeddingEngine(model_name=model_name, cache_dir=self.model_cache_dir)
+        self._embedder_binding = (model_name, engine)
+        return engine
 
     def _get_reranker(self) -> RerankEngine:
         if self._reranker is None:
@@ -106,8 +108,15 @@ class MemoryStore:
                     conn.rollback()
                 conn.execute("BEGIN")
                 generations = self._vector_generations(conn)
+            meta = dict(conn.execute(
+                "SELECT key, value FROM meta WHERE key IN ('embedding_model', 'embedding_dim')"
+            ))
+            model_name = meta.get("embedding_model") or DEFAULT_EMBED_MODEL
+            embedding_dim = int(meta.get("embedding_dim") or "0")
 
-            if cache is not None and generations is not None and cache.generations == generations:
+            if (cache is not None and generations is not None
+                    and cache.generations == generations and cache.model_name == model_name
+                    and cache.embedding_dim == embedding_dim):
                 return cache
 
             if (
@@ -139,7 +148,7 @@ class MemoryStore:
             row["id"]: (row["source_type"] or "", row["conversation_uuid"] or "", row["created_at"] or "")
             for row in metadata_rows
         }
-        cache = VectorCache(generations, ids, matrix, id_to_row, metadata)
+        cache = VectorCache(generations, model_name, embedding_dim, ids, matrix, id_to_row, metadata)
         self._vector_cache = cache
         return cache
 
@@ -342,37 +351,46 @@ class MemoryStore:
         if mode in ("hybrid", "keyword"):
             fts_q = build_fts_query(query)
             if fts_q:
+                scope_clauses: list[str] = []
+                scope_params: list[Any] = [fts_q]
+                if conv_uuid_filter:
+                    scope_clauses.append("c.conversation_uuid = ?")
+                    scope_params.append(conv_uuid_filter)
+                if allowed_sources is not None:
+                    if allowed_sources:
+                        placeholders = ",".join("?" for _ in allowed_sources)
+                        scope_clauses.append(f"c.source_type IN ({placeholders})")
+                        scope_params.extend(sorted(allowed_sources))
+                    else:
+                        scope_clauses.append("0")
+                if date_from:
+                    scope_clauses.append("(c.created_at = '' OR c.created_at >= ?)")
+                    scope_params.append(date_from)
+                if date_to_end:
+                    scope_clauses.append("(c.created_at = '' OR c.created_at <= ?)")
+                    scope_params.append(date_to_end)
+                scope_sql = "".join(f" AND {clause}" for clause in scope_clauses)
                 with self._connect() as conn:
                     try:
                         rows = conn.execute(
-                            """
-                            SELECT c.id, c.source_type, c.conversation_uuid, c.created_at,
+                            f"""
+                            SELECT c.id,
                                    bm25(chunks_fts, 3.0, 2.0, 1.0) AS rank_score
                             FROM chunks_fts
                             JOIN chunks c ON c.id = chunks_fts.rowid
-                            WHERE chunks_fts MATCH ?
+                            WHERE chunks_fts MATCH ?{scope_sql}
                             ORDER BY rank_score
                             LIMIT ?
                             """,
-                            (fts_q, candidate_k * 3),
+                            (*scope_params, candidate_k),
                         ).fetchall()
                     except sqlite3.OperationalError:
                         rows = []
 
-                rank_pos = 0
-                for r in rows:
-                    if not passes_filters(
-                        r["source_type"] or "",
-                        r["conversation_uuid"] or "",
-                        r["created_at"] or "",
-                    ):
-                        continue
-                    rank_pos += 1
+                for rank_pos, r in enumerate(rows, start=1):
                     cid = int(r["id"])
                     kw_ranks[cid] = rank_pos
                     kw_scores[cid] = float(-r["rank_score"])
-                    if rank_pos >= candidate_k:
-                        break
 
         # 2. Semantic vector leg
         sem_ranks: dict[int, int] = {}
@@ -383,7 +401,7 @@ class MemoryStore:
             vector_cache = self._ensure_vector_cache()
             vec_ids, vec_mat = vector_cache.ids, vector_cache.matrix
             if vec_mat.shape[0] > 0:
-                q_vec = self._get_embedder().embed_query(query)
+                q_vec = self._get_embedder(vector_cache.model_name).embed_query(query)
                 sims = vec_mat @ q_vec
 
                 if (
@@ -1053,44 +1071,63 @@ class MemoryStore:
         pieces = chunk_text(content, max_chars=800, overlap=120)
         prefixed = [f"[Memory Note | {category} | {title}]: {p}" for p in pieces]
 
-        meta = self.get_meta()
-        has_embeddings = int(meta.get("embedding_dim") or "0") > 0
-        blobs: list[bytes | None] = [None] * len(prefixed)
-        if has_embeddings and prefixed:
-            mat = self._get_embedder().embed_passages(prefixed)
-            blobs = [mat[i].tobytes() for i in range(len(prefixed))]
+        for _ in range(3):
+            with self._connect() as conn:
+                meta = dict(conn.execute(
+                    "SELECT key, value FROM meta WHERE key IN "
+                    "('vector_generation', 'embedding_model', 'embedding_dim')"
+                ))
+            model_name = meta.get("embedding_model") or DEFAULT_EMBED_MODEL
+            embedding_dim = int(meta.get("embedding_dim") or "0")
+            blobs: list[bytes | None] = [None] * len(prefixed)
+            if embedding_dim > 0 and prefixed:
+                mat = self._get_embedder(model_name).embed_passages(prefixed)
+                if mat.shape != (len(prefixed), embedding_dim):
+                    raise ValueError("Embedding model dimension differs from the index")
+                blobs = [mat[i].tobytes() for i in range(len(prefixed))]
 
-        with self._connect() as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO memory_notes(title, category, tags, content, source, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (title, category.strip() or "general", tags.strip(), content, source, now, now),
-            )
-            note_id = int(cur.lastrowid)
-            for i, txt in enumerate(prefixed):
-                conn.execute(
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                current = dict(conn.execute(
+                    "SELECT key, value FROM meta WHERE key IN "
+                    "('vector_generation', 'embedding_model', 'embedding_dim')"
+                ))
+                if current != meta:
+                    conn.rollback()
+                    continue
+                cur = conn.execute(
                     """
-                    INSERT INTO chunks(
-                        source_type, source_id, conversation_uuid, conversation_name,
-                        message_uuid, message_index, sender, created_at, title, text,
-                        fts_tokens, embedding
-                    ) VALUES (?, ?, '', ?, '', NULL, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO memory_notes(title, category, tags, content, source, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (
-                        "memory_note",
-                        str(note_id),
-                        f"Memory Note: {title}",
-                        source,
-                        now,
-                        title,
-                        txt,
-                        tokenize_for_fts(txt),
-                        blobs[i],
-                    ),
+                    (title, category.strip() or "general", tags.strip(), content, source, now, now),
                 )
-            conn.commit()
+                note_id = int(cur.lastrowid)
+                for i, txt in enumerate(prefixed):
+                    conn.execute(
+                        """
+                        INSERT INTO chunks(
+                            source_type, source_id, conversation_uuid, conversation_name,
+                            message_uuid, message_index, sender, created_at, title, text,
+                            fts_tokens, embedding
+                        ) VALUES (?, ?, '', ?, '', NULL, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            "memory_note",
+                            str(note_id),
+                            f"Memory Note: {title}",
+                            source,
+                            now,
+                            title,
+                            txt,
+                            tokenize_for_fts(txt),
+                            blobs[i],
+                        ),
+                    )
+                conn.commit()
+            break
+        else:
+            raise RuntimeError("Index generation changed while embedding the note; retry the write")
 
         return {
             "note_id": note_id,
