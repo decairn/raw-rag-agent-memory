@@ -43,7 +43,7 @@ def test_vector_cache_survives_noop_sync_and_reloads_after_indexing(
     build_database(db_path=db_path, init_empty=True, skip_embeddings=True)
     agy_dir, _, _ = _setup_synthetic_local_agents(tmp_path / "agents")
     store = MemoryStore(db_path=db_path)
-    monkeypatch.setattr(store, "_get_embedder", SyntheticEmbedder)
+    monkeypatch.setattr(store, "_get_embedder", lambda model_name=None: SyntheticEmbedder())
 
     def sync():
         return sync_local_agents(

@@ -91,6 +91,8 @@ If you also have a Claude web data export folder, tell the agent its path and it
 
 In keyword search, conversation, source, attachment, and date filters narrow matches before the ranked candidate limit is applied.
 
+The running server reloads the embedding model when an index rebuild publishes a new vector generation. A rebuild must commit `embedding_model`, `embedding_dim`, `vector_generation`, and the corresponding chunk embeddings together. Memory note writes recheck this metadata before committing and retry if it changes while embeddings are generated.
+
 ---
 
 ## Resource Footprint
