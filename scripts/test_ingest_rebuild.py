@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from ingest import build_database
+from ingest import build_database, init_db
 
 
 class FakeEmbedder:
@@ -93,4 +93,60 @@ def test_embedding_failure_rolls_back_rebuild(tmp_path: Path, monkeypatch: pytes
     with sqlite3.connect(db_path) as conn:
         assert conn.execute("SELECT COUNT(*) FROM conversations").fetchone()[0] == 2
         assert conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] == 6
+        assert conn.execute("SELECT COUNT(*) FROM memory_notes").fetchone()[0] == 1
+
+
+def test_note_committed_just_before_write_lock_survives(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    db_path = tmp_path / "memory.db"
+    seed(db_path)
+    original_connect = sqlite3.connect
+    inserted = False
+
+    class ConcurrentNoteConnection(sqlite3.Connection):
+        def executescript(self, script):
+            nonlocal inserted
+            if not inserted and "DROP TABLE IF EXISTS memory_notes" in script:
+                inserted = True
+                with original_connect(db_path) as writer:
+                    writer.execute("INSERT INTO memory_notes(title, content, created_at, updated_at) VALUES ('Concurrent', 'new note', 'today', 'today')")
+            return super().executescript(script)
+
+    monkeypatch.setattr("ingest.sqlite3.connect", lambda path: original_connect(path, factory=ConcurrentNoteConnection))
+    build_database(db_path=db_path, init_empty=True, skip_embeddings=True)
+    assert inserted
+    with original_connect(db_path) as conn:
+        assert {row[0] for row in conn.execute("SELECT title FROM memory_notes")} == {"Keep", "Concurrent"}
+
+
+def test_note_snapshot_read_error_aborts_rebuild(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    db_path = tmp_path / "memory.db"
+    seed(db_path)
+    original_connect = sqlite3.connect
+
+    class FailingNoteConnection(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if "SELECT * FROM memory_notes" in sql:
+                raise sqlite3.OperationalError("synthetic note read failure")
+            return super().execute(sql, *args)
+
+        def executescript(self, script):
+            if "CREATE TEMP TABLE preserved_notes" in script:
+                raise sqlite3.OperationalError("synthetic note read failure")
+            return super().executescript(script)
+
+    monkeypatch.setattr("ingest.sqlite3.connect", lambda path: original_connect(path, factory=FailingNoteConnection))
+    with pytest.raises(sqlite3.OperationalError, match="synthetic note read failure"):
+        build_database(db_path=db_path, init_empty=True, skip_embeddings=True)
+    with original_connect(db_path) as conn:
+        assert conn.execute("SELECT title FROM memory_notes").fetchall() == [("Keep",)]
+
+
+def test_init_db_does_not_commit_callers_transaction(tmp_path: Path):
+    db_path = tmp_path / "memory.db"
+    seed(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("INSERT INTO memory_notes(title, content, created_at, updated_at) VALUES ('Uncommitted', 'body', 'today', 'today')")
+        with pytest.raises(sqlite3.ProgrammingError, match="active transaction"):
+            init_db(conn)
+        conn.rollback()
         assert conn.execute("SELECT COUNT(*) FROM memory_notes").fetchone()[0] == 1

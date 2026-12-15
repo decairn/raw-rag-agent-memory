@@ -238,16 +238,15 @@ def refresh_meta_stats(conn: sqlite3.Connection) -> dict[str, Any]:
 
 def init_db(conn: sqlite3.Connection, preserve_notes: bool = True) -> list[dict[str, Any]]:
     """Recreate the schema inside the transaction that will publish the rebuilt index."""
-    saved_notes: list[dict[str, Any]] = []
-    if preserve_notes:
-        try:
-            conn.row_factory = sqlite3.Row
-            rows = conn.execute("SELECT * FROM memory_notes ORDER BY id").fetchall()
-            saved_notes = [dict(r) for r in rows]
-        except sqlite3.OperationalError:
-            saved_notes = []
+    if conn.in_transaction:
+        raise sqlite3.ProgrammingError("init_db requires a connection without an active transaction")
 
     existing_tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    note_snapshot_sql = (
+        "CREATE TEMP TABLE preserved_notes AS SELECT * FROM memory_notes ORDER BY id;"
+        if preserve_notes and "memory_notes" in existing_tables
+        else ""
+    )
     history_tables = {"conversations", "messages", "attachments", "extracted_artifacts", "chunks", "meta"}
     snapshot_sql = ""
     if history_tables <= existing_tables:
@@ -272,6 +271,7 @@ def init_db(conn: sqlite3.Connection, preserve_notes: bool = True) -> list[dict[
         PRAGMA synchronous = NORMAL;
         BEGIN IMMEDIATE;
         """
+        + note_snapshot_sql
         + snapshot_sql
         + """
         DROP TRIGGER IF EXISTS chunks_ai;
@@ -290,7 +290,12 @@ def init_db(conn: sqlite3.Connection, preserve_notes: bool = True) -> list[dict[
         + SCHEMA_SQL
         + VECTOR_CACHE_SCHEMA_SQL
     )
-    return saved_notes
+    if not conn.in_transaction:
+        raise sqlite3.ProgrammingError("schema rebuild ended its transaction before publication")
+    if not note_snapshot_sql:
+        return []
+    conn.row_factory = sqlite3.Row
+    return [dict(row) for row in conn.execute("SELECT * FROM preserved_notes ORDER BY id")]
 
 
 def restore_preserved_history(conn: sqlite3.Connection) -> list[dict[str, Any]]:
