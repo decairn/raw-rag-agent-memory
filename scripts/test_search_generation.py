@@ -1,6 +1,7 @@
 """Regression tests for model and vector generation consistency during live rebuilds."""
 
 import sqlite3
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -81,3 +82,70 @@ def test_note_write_retries_when_generation_changes_during_embedding(
     assert len(blob) == len(vector) * 4
     assert FakeEmbedder.created == ["old", new_model]
     assert note["chunks_indexed"] == 1
+
+
+def test_legacy_migration_reads_model_from_final_snapshot(
+    db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript("""
+            DROP TRIGGER chunks_vector_insert;
+            DROP TRIGGER chunks_vector_delete;
+            DROP TRIGGER chunks_vector_update;
+            DROP TRIGGER chunks_vector_filter_update;
+            DELETE FROM meta WHERE key IN ('vector_generation', 'vector_filter_generation');
+        """)
+    original = MemoryStore._vector_generations
+    calls = 0
+
+    def generations(conn: sqlite3.Connection) -> tuple[str, str] | None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            with sqlite3.connect(db_path) as writer:
+                writer.execute("UPDATE chunks SET embedding = ?",
+                               (np.array([1, 0, 0], dtype=np.float32).tobytes(),))
+                writer.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                                   [("embedding_model", "new-wide"), ("embedding_dim", "3")])
+        return original(conn)
+
+    monkeypatch.setattr(MemoryStore, "_vector_generations", staticmethod(generations))
+    cache = MemoryStore(db_path=db_path)._ensure_vector_cache()
+    assert cache.model_name == "new-wide"
+    assert cache.embedding_dim == 3
+    assert cache.matrix.shape == (1, 3)
+
+
+def test_concurrent_model_requests_return_their_own_engine(db_path: Path) -> None:
+    start_other = threading.Event()
+    other_done = threading.Event()
+    main_thread = threading.current_thread()
+
+    class InterleavingStore(MemoryStore):
+        reads = 0
+
+        def __getattribute__(self, name: str):
+            if name == "_embedder" and threading.current_thread() is main_thread:
+                reads = object.__getattribute__(self, "reads") + 1
+                object.__setattr__(self, "reads", reads)
+                if reads == 2:
+                    start_other.set()
+                    assert other_done.wait(2)
+            return super().__getattribute__(name)
+
+    store = InterleavingStore(db_path=db_path)
+    result: list[FakeEmbedder] = []
+
+    def select_other() -> None:
+        assert start_other.wait(2)
+        result.append(store._get_embedder("new-wide"))
+        other_done.set()
+
+    worker = threading.Thread(target=select_other)
+    worker.start()
+    selected = store._get_embedder("old")
+    start_other.set()
+    worker.join(timeout=2)
+    assert not worker.is_alive()
+    assert selected.model_name == "old"
+    assert result[0].model_name == "new-wide"

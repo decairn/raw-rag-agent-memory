@@ -48,8 +48,7 @@ class MemoryStore:
     ) -> None:
         self.db_path = Path(db_path)
         self.model_cache_dir = Path(model_cache_dir)
-        self._embedder: EmbeddingEngine | None = None
-        self._embedder_model_name: str | None = None
+        self._embedder_binding: tuple[str, EmbeddingEngine] | None = None
         self._reranker: RerankEngine | None = None
         self._vector_cache: VectorCache | None = None
 
@@ -69,12 +68,12 @@ class MemoryStore:
 
     def _get_embedder(self, model_name: str | None = None) -> EmbeddingEngine:
         model_name = model_name or self.get_meta().get("embedding_model") or DEFAULT_EMBED_MODEL
-        if self._embedder is None or self._embedder_model_name != model_name:
-            self._embedder = EmbeddingEngine(
-                model_name=model_name, cache_dir=self.model_cache_dir
-            )
-            self._embedder_model_name = model_name
-        return self._embedder
+        binding = self._embedder_binding
+        if binding is not None and binding[0] == model_name:
+            return binding[1]
+        engine = EmbeddingEngine(model_name=model_name, cache_dir=self.model_cache_dir)
+        self._embedder_binding = (model_name, engine)
+        return engine
 
     def _get_reranker(self) -> RerankEngine:
         if self._reranker is None:
@@ -98,9 +97,6 @@ class MemoryStore:
             # Read the generation and any changed rows from the same WAL snapshot.
             conn.execute("BEGIN")
             generations = self._vector_generations(conn)
-            meta = dict(conn.execute(
-                "SELECT key, value FROM meta WHERE key IN ('embedding_model', 'embedding_dim')"
-            ))
             if generations is None:
                 conn.rollback()
                 try:
@@ -112,6 +108,9 @@ class MemoryStore:
                     conn.rollback()
                 conn.execute("BEGIN")
                 generations = self._vector_generations(conn)
+            meta = dict(conn.execute(
+                "SELECT key, value FROM meta WHERE key IN ('embedding_model', 'embedding_dim')"
+            ))
             model_name = meta.get("embedding_model") or DEFAULT_EMBED_MODEL
             embedding_dim = int(meta.get("embedding_dim") or "0")
 
