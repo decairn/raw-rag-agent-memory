@@ -12,6 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ingest_har
 from ingest import SCHEMA_SQL
 
+CONV_ONE = "11111111-1111-4111-8111-111111111111"
+CONV_TWO = "22222222-2222-4222-8222-222222222222"
 
 class StubEmbedder:
     def __init__(self, **kwargs):
@@ -46,21 +48,21 @@ def test_partial_overlapping_repeated_import_preserves_records_and_search(tmp_pa
     _har(first, [_event(1, "user", "Original prompt needle"), _event(2, "assistant", "Original answer needle", artifact=True)])
     _har(second, [_event(2, "assistant", "Original answer needle", artifact=True), _event(3, "user", "New prompt needle")])
 
-    ingest_har.merge_supplement_chat(db, "conversation-1", "Rescue", [first], [transcript])
-    ingest_har.merge_supplement_chat(db, "conversation-1", "Rescue", [second], [])
-    ingest_har.merge_supplement_chat(db, "conversation-1", "Rescue", [second], [transcript])
+    ingest_har.merge_supplement_chat(db, CONV_ONE, "Rescue", [first], [transcript])
+    ingest_har.merge_supplement_chat(db, CONV_ONE, "Rescue", [second], [])
+    ingest_har.merge_supplement_chat(db, CONV_ONE, "Rescue", [second], [transcript])
 
     with sqlite3.connect(db) as conn:
-        assert conn.execute("SELECT uuid FROM messages WHERE conversation_uuid = ? ORDER BY seq_index", ("conversation-1",)).fetchall() == [("ev-1",), ("ev-2",), ("ev-3",)]
-        assert conn.execute("SELECT COUNT(*) FROM attachments WHERE conversation_uuid = ?", ("conversation-1",)).fetchone()[0] == 1
-        assert conn.execute("SELECT COUNT(*) FROM extracted_artifacts WHERE conversation_uuid = ?", ("conversation-1",)).fetchone()[0] == 1
+        assert conn.execute("SELECT uuid FROM messages WHERE conversation_uuid = ? ORDER BY seq_index", (CONV_ONE,)).fetchall() == [("ev-1",), ("ev-2",), ("ev-3",)]
+        assert conn.execute("SELECT COUNT(*) FROM attachments WHERE conversation_uuid = ?", (CONV_ONE,)).fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM extracted_artifacts WHERE conversation_uuid = ?", (CONV_ONE,)).fetchone()[0] == 1
         for needle in ("Original prompt needle", "Original answer needle", "New prompt needle", "Original transcript needle", "Plan details"):
-            assert conn.execute("SELECT COUNT(*) FROM chunks WHERE conversation_uuid = ? AND text LIKE ?", ("conversation-1", f"%{needle}%")).fetchone()[0] >= 1
+            assert conn.execute("SELECT COUNT(*) FROM chunks WHERE conversation_uuid = ? AND text LIKE ?", (CONV_ONE, f"%{needle}%")).fetchone()[0] >= 1
         for term in ("Original", "New", "transcript", "Plan"):
             assert conn.execute("""SELECT COUNT(*) FROM chunks_fts JOIN chunks ON chunks.id = chunks_fts.rowid
-                WHERE chunks.conversation_uuid = ? AND chunks_fts MATCH ?""", ("conversation-1", term)).fetchone()[0] >= 1
-        assert conn.execute("SELECT COUNT(*) FROM chunks WHERE conversation_uuid = ?", ("conversation-1",)).fetchone()[0] == 5
-        assert conn.execute("SELECT message_count, attachment_count, artifact_count FROM conversations WHERE uuid = ?", ("conversation-1",)).fetchone() == (3, 1, 1)
+                WHERE chunks.conversation_uuid = ? AND chunks_fts MATCH ?""", (CONV_ONE, term)).fetchone()[0] >= 1
+        assert conn.execute("SELECT COUNT(*) FROM chunks WHERE conversation_uuid = ?", (CONV_ONE,)).fetchone()[0] == 5
+        assert conn.execute("SELECT message_count, attachment_count, artifact_count FROM conversations WHERE uuid = ?", (CONV_ONE,)).fetchone() == (3, 1, 1)
 
 
 def test_earlier_page_and_adjacent_assistant_events_keep_stable_identities(tmp_path, monkeypatch):
@@ -72,8 +74,8 @@ def test_earlier_page_and_adjacent_assistant_events_keep_stable_identities(tmp_p
     earlier = tmp_path / "earlier.har"
     _har(later, [_event(2, "assistant", "Middle answer"), _event(3, "assistant", "Final answer")])
     _har(earlier, [_event(1, "user", "Initial prompt"), _event(2, "assistant", "Middle answer")])
-    ingest_har.merge_supplement_chat(db, "conversation-2", "Rescue", [later], [])
-    ingest_har.merge_supplement_chat(db, "conversation-2", "Rescue", [earlier], [])
+    ingest_har.merge_supplement_chat(db, CONV_TWO, "Rescue", [later], [])
+    ingest_har.merge_supplement_chat(db, CONV_TWO, "Rescue", [earlier], [])
     with sqlite3.connect(db) as conn:
-        assert conn.execute("SELECT uuid, main_turn_index FROM messages WHERE conversation_uuid = ? ORDER BY seq_index", ("conversation-2",)).fetchall() == [("ev-1", 1), ("ev-2", 2), ("ev-3", 3)]
-        assert conn.execute("SELECT COUNT(*) FROM chunks WHERE conversation_uuid = ? AND source_type = 'message'", ("conversation-2",)).fetchone()[0] == 3
+        assert conn.execute("SELECT uuid, main_turn_index FROM messages WHERE conversation_uuid = ? ORDER BY seq_index", (CONV_TWO,)).fetchall() == [("ev-1", 1), ("ev-2", 2), ("ev-3", 3)]
+        assert conn.execute("SELECT COUNT(*) FROM chunks WHERE conversation_uuid = ? AND source_type = 'message'", (CONV_TWO,)).fetchone()[0] == 3

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -27,7 +28,7 @@ from config import (
     MODEL_CACHE_DIR,
 )
 from embeddings import EmbeddingEngine
-from ingest import refresh_meta_stats
+from ingest import ensure_private_file, refresh_meta_stats
 from text_utils import chunk_text, tokenize_for_fts
 
 NORMALIZED_DIR = DATA_DIR / "supplement_normalized"
@@ -226,6 +227,10 @@ def merge_supplement_chat(
     txt_paths: list[Path],
     model_cache_dir: Path = MODEL_CACHE_DIR,
 ) -> dict[str, Any]:
+    try:
+        conv_uuid = str(uuid_mod.UUID(conv_uuid))
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise ValueError("Conversation ID must be a valid UUID") from exc
     short_id = conv_uuid[:8]
     events = parse_har_events(har_paths)
     messages, artifacts = events_to_messages_and_artifacts(events, conv_uuid)
@@ -265,27 +270,40 @@ def merge_supplement_chat(
     updated_at = next((m["created_at"] for m in reversed(messages) if m["created_at"]), created_at)
 
     norm_dir = Path(db_path).resolve().parent / "supplement_normalized"
-    norm_dir.mkdir(parents=True, exist_ok=True)
+    norm_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name != "nt":
+        norm_dir.chmod(0o700)
     safe_name = re.sub(r"[^\w\-\u4e00-\u9fff]+", "_", name).strip("_") or short_id
     norm_path = norm_dir / f"{short_id}_{safe_name}.json"
-    norm_path.write_text(
-        json.dumps(
-            {
-                "uuid": conv_uuid,
-                "name": name,
-                "created_at": created_at,
-                "updated_at": updated_at,
-                "message_count": len(messages),
-                "messages": messages,
-                "companion_transcripts": [a["file_name"] for a in txt_attachments],
-                "artifact_count": len(artifacts),
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
+    sidecar = json.dumps(
+        {
+            "uuid": conv_uuid,
+            "name": name,
+            "created_at": created_at,
+            "updated_at": updated_at,
+            "message_count": len(messages),
+            "messages": messages,
+            "companion_transcripts": [a["file_name"] for a in txt_attachments],
+            "artifact_count": len(artifacts),
+        },
+        ensure_ascii=False,
+        indent=2,
     )
+    fd = os.open(norm_path, os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        else:
+            norm_path.chmod(0o600)
+        os.ftruncate(fd, 0)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
+            f.write(sidecar)
+    finally:
+        if fd != -1:
+            os.close(fd)
 
+    ensure_private_file(Path(db_path))
     conn = sqlite3.connect(str(db_path), timeout=30.0)
     try:
         model_row = conn.execute("SELECT value FROM meta WHERE key = 'embedding_model'").fetchone()

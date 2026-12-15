@@ -8,6 +8,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -190,13 +191,22 @@ def install_linux_cron(
     sync_script = SCRIPTS_DIR / "sync_local_agents.py"
     log_path = DATA_DIR / log_name
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+    def cron_quote(value: object) -> str:
+        text = str(value)
+        if "\n" in text or "\r" in text:
+            raise ValueError("Cron values cannot contain newlines")
+        # Cron processes percent signs before passing the command to the shell.
+        return shlex.quote(text).replace("%", r"\%")
+
     line = (
         f"*/{mins} * * * * HF_HUB_OFFLINE=1 "
-        f"LOCAL_MEMORY_HOME='{MEMORY_HOME}' "
-        f"LOCAL_MEMORY_DB_PATH='{DB_PATH}' "
-        f"LOCAL_MEMORY_MODEL_CACHE='{MODEL_CACHE_DIR}' "
-        f"LOCAL_MEMORY_INSTANCE='{slug}' "
-        f"'{python_bin}' '{sync_script}' --platforms '{platforms}' --quiet >> '{log_path}' 2>&1 {marker}"
+        f"LOCAL_MEMORY_HOME={cron_quote(MEMORY_HOME)} "
+        f"LOCAL_MEMORY_DB_PATH={cron_quote(DB_PATH)} "
+        f"LOCAL_MEMORY_MODEL_CACHE={cron_quote(MODEL_CACHE_DIR)} "
+        f"LOCAL_MEMORY_INSTANCE={cron_quote(slug)} "
+        f"{cron_quote(python_bin)} {cron_quote(sync_script)} --platforms {cron_quote(platforms)} "
+        f"--quiet >> {cron_quote(log_path)} 2>&1 {marker}"
     )
     existing = subprocess.run(["crontab", "-l"], capture_output=True, text=True, check=False)
     lines = [

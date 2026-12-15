@@ -38,6 +38,10 @@ export only data already loaded into your own logged-in Chrome tab:
    - Linux: `xclip -o -selection clipboard > "$MEMORY_HOME/supplements/<chat_title>_<short_id>.txt"`
 
 ### Step 3: Merge Incrementally into `memory.db`
+
+Pass the chat's UUID with `--uuid`; malformed identifiers are rejected before
+the normalized sidecar or database is opened.
+
 ```bash
 HF_HUB_OFFLINE=1 LOCAL_MEMORY_HOME="$MEMORY_HOME" \
 "$MEMORY_HOME/memory_mcp/.venv/bin/python" "$MEMORY_HOME/memory_mcp/ingest_har.py" \
@@ -53,3 +57,5 @@ conversation, and embeds only new chunks offline. Repeating an import does not
 duplicate records. The normalized JSON file in
 `$MEMORY_HOME/data/supplement_normalized/` describes the latest supplied batch;
 keep the raw HAR files if you need a complete backup outside `memory.db`.
+On POSIX systems, the database and normalized sidecar use owner-only file
+permissions, and the sidecar directory uses owner-only directory permissions.

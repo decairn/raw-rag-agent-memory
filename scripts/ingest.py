@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 import time
@@ -712,6 +713,18 @@ def restore_memory_notes(
     return chunk_rows
 
 
+def ensure_private_file(path: Path) -> None:
+    """Create or tighten a local memory file before writing sensitive content."""
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        else:
+            path.chmod(0o600)
+    finally:
+        os.close(fd)
+
+
 def build_database(
     db_path: Path = DB_PATH,
     embed_model: str = DEFAULT_EMBED_MODEL,
@@ -722,6 +735,7 @@ def build_database(
     preserve_notes: bool = True,
 ) -> dict[str, Any]:
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_private_file(db_path)
 
     conn = sqlite3.connect(str(db_path))
     try:
