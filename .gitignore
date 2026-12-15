@@ -1,0 +1,28 @@
+# Local memory database, model cache, sync logs and normalized captures
+/data/
+memory.db
+memory.db-wal
+memory.db-shm
+memory.db-journal
+
+# Private exports and companion transcripts under the default memory home
+/conversations.json
+/conversations-*.zip
+/memories/
+/projects/
+/artifacts/
+/supplements/
+*.har
+.env
+.env.local
+
+# Python environments and test output
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local code graph
+/graphify-out/
