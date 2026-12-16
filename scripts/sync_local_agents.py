@@ -37,6 +37,18 @@ from text_utils import chunk_text, tokenize_for_fts
 
 SYNC_STATE_KEY = "local_agents_sync_state"
 USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
+CODEX_USER_BOILERPLATE_RE = re.compile(
+    r"^\s*(?:"
+    r"# AGENTS\.md instructions[^\n]*\n+\s*<INSTRUCTIONS>.*?</INSTRUCTIONS>"
+    r"|<environment_context>.*?</environment_context>"
+    r"|<skill>.*?</skill>"
+    r"|<permissions\s+instructions>.*?</permissions\s+instructions>"
+    r"|<collaboration_mode>.*?</collaboration_mode>"
+    r"|<turn_aborted>.*?</turn_aborted>"
+    r"|<INSTRUCTIONS>.*?</INSTRUCTIONS>"
+    r")\s*",
+    re.S,
+)
 
 
 def _iso_from_mtime(path: Path) -> str:
@@ -354,10 +366,23 @@ def discover_codex_chats(codex_dir: Path | None = None) -> list[dict[str, Any]]:
     return items
 
 
+def _strip_codex_user_boilerplate(text: str) -> str:
+    cleaned = text.strip()
+    while cleaned:
+        updated = CODEX_USER_BOILERPLATE_RE.sub("", cleaned, count=1).strip()
+        if updated == cleaned:
+            break
+        cleaned = updated
+    if cleaned.startswith("# AGENTS.md instructions"):
+        return ""
+    return cleaned
+
+
 def parse_codex_item(item: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     jf: Path = item["path"]
     cid = item["conv_id"]
     messages: list[dict[str, Any]] = []
+    last_by_sender: dict[str, tuple[str, str]] = {}
 
     with jf.open("r", encoding="utf-8", errors="replace") as f:
         for line_no, line in enumerate(f):
@@ -379,35 +404,47 @@ def parse_codex_item(item: dict[str, Any]) -> tuple[list[dict[str, Any]], list[d
             # Support both response_item(type=message) and direct role/content records
             role = None
             content = None
+            source_kind = None
             if otype == "response_item" and isinstance(payload, dict) and payload.get("type") == "message":
                 role = payload.get("role")
                 content = payload.get("content")
+                source_kind = "response_item"
             elif otype == "event_msg" and isinstance(payload, dict) and payload.get("type") in ("user_message", "agent_message"):
                 role = "user" if payload["type"] == "user_message" else "assistant"
                 content = payload.get("message")
+                source_kind = "event_msg"
             elif obj.get("role") in ("user", "assistant"):
                 role = obj["role"]
                 content = obj.get("content")
+                source_kind = "direct"
 
-            if role not in ("user", "assistant"):
+            if role not in ("user", "assistant") or source_kind is None:
                 continue
 
             texts: list[str] = []
             if isinstance(content, str) and content.strip():
-                texts.append(content.strip())
+                t = _strip_codex_user_boilerplate(content) if role == "user" else content.strip()
+                if t:
+                    texts.append(t)
             elif isinstance(content, list):
                 for blk in content:
                     if isinstance(blk, dict) and blk.get("type") in ("input_text", "output_text", "text"):
                         t = (blk.get("text") or "").strip()
+                        if role == "user" and blk.get("type") in ("input_text", "text"):
+                            t = _strip_codex_user_boilerplate(t)
                         if t:
                             texts.append(t)
             clean = "\n\n".join(texts).strip()
             if not clean:
                 continue
-            # Avoid duplicating exact consecutive user/assistant lines emitted in both response_item and event_msg
+            # Avoid duplicating exact user/assistant lines emitted in both response_item and event_msg
             sender = "human" if role == "user" else "assistant"
             if messages and messages[-1]["sender"] == sender and messages[-1]["text_clean"] == clean:
                 continue
+            prev = last_by_sender.get(sender)
+            if prev is not None and prev[1] == clean and prev[0] != source_kind:
+                continue
+            last_by_sender[sender] = (source_kind, clean)
             messages.append(
                 {
                     "uuid": f"cdx-{cid}-line-{line_no}",
