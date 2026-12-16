@@ -881,6 +881,32 @@ def sync_local_agents(
             ))
             if current_meta != index_meta:
                 raise RuntimeError("Embedding index changed while transcript vectors were prepared; retry sync")
+            blob_dims = {
+                len(blob) // 4
+                for _, _, _, prepared in pending
+                for blob in prepared.values()
+                if blob
+            }
+            if len(blob_dims) > 1:
+                raise RuntimeError(
+                    f"Inconsistent embedding dimensions prepared during sync: {sorted(blob_dims)}"
+                )
+            actual_dim = next(iter(blob_dims), 0)
+            if actual_dim > 0:
+                existing_dim = int(current_meta.get("embedding_dim") or "0")
+                if existing_dim == 0:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES ('embedding_dim', ?)",
+                        (str(actual_dim),),
+                    )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES ('embedding_model', ?)",
+                        (model_name,),
+                    )
+                elif existing_dim != actual_dim:
+                    raise RuntimeError(
+                        f"Embedding dimension mismatch: index expects {existing_dim}, got {actual_dim}"
+                    )
             for item, messages, artifacts, prepared in pending:
                 res = upsert_synced_conversation(
                     conn, embedder, item, messages, artifacts, force=force,
