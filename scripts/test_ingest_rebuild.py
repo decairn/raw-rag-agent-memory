@@ -76,6 +76,140 @@ def test_rebuild_preserves_other_sources_and_reembeds(tmp_path: Path, monkeypatc
         assert conn.execute("SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH 'Rescued'").fetchone()[0] >= 1
 
 
+def test_rebuild_with_nonempty_export_preserves_local_history_without_id_collision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    db_path = tmp_path / "memory.db"
+    seed(db_path)
+    message_cols = (
+        "uuid, conversation_uuid, parent_message_uuid, seq_index, "
+        "is_main_branch, main_turn_index, sender, created_at, updated_at, "
+        "text_clean, thinking, tool_summary, files_json"
+    )
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE messages
+            SET parent_message_uuid = 'root-parent',
+                is_main_branch = 0,
+                main_turn_index = 7,
+                created_at = '2026-01-02T03:04:05Z',
+                updated_at = '2026-01-02T03:05:06Z',
+                thinking = 'preserved reasoning',
+                tool_summary = '[{"name":"read_file"}]',
+                files_json = '["notes.md"]'
+            WHERE uuid = 'synced-msg'
+            """
+        )
+        expected_preserved_messages = conn.execute(
+            f"SELECT {message_cols} FROM messages ORDER BY id"
+        ).fetchall()
+    export = tmp_path / "export"
+    export.mkdir()
+    exported_conversations = [
+        {
+            "uuid": "exported-conv",
+            "name": "Exported Session",
+            "summary": "Claude web export",
+            "created_at": "2026-01-01T10:00:00Z",
+            "updated_at": "2026-01-01T10:05:00Z",
+            "chat_messages": [
+                {
+                    "uuid": "exp-msg-1",
+                    "parent_message_uuid": None,
+                    "sender": "human",
+                    "created_at": "2026-01-01T10:00:00Z",
+                    "updated_at": "2026-01-01T10:00:00Z",
+                    "content": [{"type": "text", "text": "Please review the exported design document."}],
+                    "attachments": [
+                        {
+                            "file_name": "design.md",
+                            "file_type": "text/markdown",
+                            "file_size": 128,
+                            "extracted_content": "Exported attachment content for rebuild verification.",
+                        }
+                    ],
+                },
+                {
+                    "uuid": "exp-msg-2",
+                    "parent_message_uuid": "exp-msg-1",
+                    "sender": "assistant",
+                    "created_at": "2026-01-01T10:05:00Z",
+                    "updated_at": "2026-01-01T10:05:00Z",
+                    "content": [
+                        {"type": "text", "text": "Here is the generated specification artifact."},
+                        {
+                            "type": "tool_use",
+                            "name": "create_file",
+                            "input": {
+                                "path": "docs/spec.md",
+                                "file_text": "Exported artifact specification body " + ("detail " * 15),
+                            },
+                        },
+                    ],
+                },
+            ],
+        }
+    ]
+    (export / "conversations.json").write_text(json.dumps(exported_conversations), encoding="utf-8")
+    monkeypatch.setattr("ingest.EmbeddingEngine", FakeEmbedder)
+
+    build_database(db_path=db_path, export_dir=export, embed_model="new")
+    build_database(db_path=db_path, export_dir=export, embed_model="new")
+
+    with sqlite3.connect(db_path) as conn:
+        assert {r[0] for r in conn.execute("SELECT uuid FROM conversations")} == {
+            "exported-conv",
+            "synced",
+            "rescued",
+        }
+        messages = conn.execute(
+            "SELECT uuid, conversation_uuid, parent_message_uuid, seq_index, sender, text_clean FROM messages ORDER BY id"
+        ).fetchall()
+        assert len(messages) == 4
+        assert {r[0] for r in messages} == {"exp-msg-1", "exp-msg-2", "synced-msg", "rescued-msg"}
+        restored_preserved_messages = conn.execute(
+            f"SELECT {message_cols} FROM messages WHERE conversation_uuid IN ('synced', 'rescued') ORDER BY id"
+        ).fetchall()
+        assert restored_preserved_messages == expected_preserved_messages
+        assert conn.execute(
+            "SELECT COUNT(*) FROM messages m JOIN conversations c ON c.uuid = m.conversation_uuid"
+        ).fetchone()[0] == 4
+
+        assert conn.execute(
+            "SELECT COUNT(*) FROM attachments a JOIN messages m ON m.uuid = a.message_uuid AND m.conversation_uuid = a.conversation_uuid"
+        ).fetchone()[0] == 3
+        assert conn.execute(
+            "SELECT COUNT(*) FROM extracted_artifacts a JOIN messages m ON m.uuid = a.message_uuid AND m.conversation_uuid = a.conversation_uuid"
+        ).fetchone()[0] == 3
+
+        assert conn.execute(
+            "SELECT COUNT(*) FROM chunks c JOIN messages m ON m.uuid = c.source_id AND m.conversation_uuid = c.conversation_uuid WHERE c.source_type='message'"
+        ).fetchone()[0] == 4
+        assert conn.execute(
+            "SELECT COUNT(*) FROM chunks c JOIN attachments a ON a.id = CAST(c.source_id AS INTEGER) AND a.conversation_uuid = c.conversation_uuid WHERE c.source_type='attachment'"
+        ).fetchone()[0] == 3
+        assert conn.execute(
+            "SELECT COUNT(*) FROM chunks c JOIN extracted_artifacts a ON a.id = CAST(c.source_id AS INTEGER) AND a.conversation_uuid = c.conversation_uuid WHERE c.source_type='extracted_artifact'"
+        ).fetchone()[0] == 3
+        assert conn.execute("SELECT COUNT(*) FROM memory_notes").fetchone()[0] == 1
+
+        chunk_embeddings = conn.execute("SELECT embedding FROM chunks").fetchall()
+        assert len(chunk_embeddings) == 11
+        assert all(np.array_equal(np.frombuffer(r[0], dtype=np.float32), [2, 2]) for r in chunk_embeddings)
+
+        for term in ("exported", "verification", "specification", "Local", "Rescued"):
+            assert conn.execute(
+                "SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH ?", (term,)
+            ).fetchone()[0] >= 1
+
+        stats = json.loads(conn.execute("SELECT value FROM meta WHERE key='stats_json'").fetchone()[0])
+        assert stats["conversations"] == 3
+        assert stats["messages"] == 4
+        assert stats["attachments"] == 3
+        assert stats["extracted_artifacts"] == 3
+
+
 def test_embedding_failure_rolls_back_rebuild(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     db_path = tmp_path / "memory.db"
     seed(db_path)

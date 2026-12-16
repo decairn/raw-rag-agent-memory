@@ -510,6 +510,32 @@ def merge_supplement_chat(
             for i in range(end - start):
                 blobs.append(mat[i].tobytes())
 
+        if blobs:
+            actual_dim = len(blobs[0]) // 4
+            if any(len(b) // 4 != actual_dim for b in blobs):
+                raise RuntimeError("Inconsistent embedding dimensions produced during HAR merge")
+            if actual_dim > 0:
+                meta_rows = dict(
+                    conn.execute(
+                        "SELECT key, value FROM meta WHERE key IN ('embedding_dim', 'embedding_model')"
+                    )
+                )
+                existing_dim = int(meta_rows.get("embedding_dim") or "0")
+                if existing_dim == 0:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES ('embedding_dim', ?)",
+                        (str(actual_dim),),
+                    )
+                    if not meta_rows.get("embedding_model"):
+                        conn.execute(
+                            "INSERT OR REPLACE INTO meta(key, value) VALUES ('embedding_model', ?)",
+                            (model_name,),
+                        )
+                elif existing_dim != actual_dim:
+                    raise RuntimeError(
+                        f"Embedding dimension mismatch: index expects {existing_dim}, got {actual_dim}"
+                    )
+
         conn.executemany(
             """
             INSERT INTO chunks(

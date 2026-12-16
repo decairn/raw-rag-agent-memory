@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+import threading
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -51,6 +52,9 @@ class MemoryStore:
         self._embedder_binding: tuple[str, EmbeddingEngine] | None = None
         self._reranker: RerankEngine | None = None
         self._vector_cache: VectorCache | None = None
+        self._embedder_lock = threading.Lock()
+        self._reranker_lock = threading.Lock()
+        self._vector_cache_lock = threading.Lock()
 
     def _connect(self) -> sqlite3.Connection:
         if not self.db_path.exists():
@@ -71,16 +75,25 @@ class MemoryStore:
         binding = self._embedder_binding
         if binding is not None and binding[0] == model_name:
             return binding[1]
-        engine = EmbeddingEngine(model_name=model_name, cache_dir=self.model_cache_dir)
-        self._embedder_binding = (model_name, engine)
-        return engine
+        with self._embedder_lock:
+            binding = self._embedder_binding
+            if binding is not None and binding[0] == model_name:
+                return binding[1]
+            engine = EmbeddingEngine(model_name=model_name, cache_dir=self.model_cache_dir)
+            self._embedder_binding = (model_name, engine)
+            return engine
 
     def _get_reranker(self) -> RerankEngine:
-        if self._reranker is None:
-            self._reranker = RerankEngine(
-                model_name=DEFAULT_RERANK_MODEL, cache_dir=self.model_cache_dir
-            )
-        return self._reranker
+        reranker = self._reranker
+        if reranker is None:
+            with self._reranker_lock:
+                reranker = self._reranker
+                if reranker is None:
+                    reranker = RerankEngine(
+                        model_name=DEFAULT_RERANK_MODEL, cache_dir=self.model_cache_dir
+                    )
+                    self._reranker = reranker
+        return reranker
 
     @staticmethod
     def _vector_generations(conn: sqlite3.Connection) -> tuple[str, str] | None:
@@ -92,65 +105,66 @@ class MemoryStore:
         return None
 
     def _ensure_vector_cache(self) -> VectorCache:
-        cache = self._vector_cache
-        with closing(self._connect()) as conn:
-            # Read the generation and any changed rows from the same WAL snapshot.
-            conn.execute("BEGIN")
-            generations = self._vector_generations(conn)
-            if generations is None:
-                conn.rollback()
-                try:
-                    conn.executescript("BEGIN IMMEDIATE;\n" + VECTOR_CACHE_SCHEMA_SQL + "COMMIT;")
-                except sqlite3.OperationalError as exc:
-                    if (exc.sqlite_errorcode & 0xff) != sqlite3.SQLITE_READONLY:
-                        raise
-                    # A legacy read-only database can still be searched without caching.
-                    conn.rollback()
+        with self._vector_cache_lock:
+            cache = self._vector_cache
+            with closing(self._connect()) as conn:
+                # Read the generation and any changed rows from the same WAL snapshot.
                 conn.execute("BEGIN")
                 generations = self._vector_generations(conn)
-            meta = dict(conn.execute(
-                "SELECT key, value FROM meta WHERE key IN ('embedding_model', 'embedding_dim')"
-            ))
-            model_name = meta.get("embedding_model") or DEFAULT_EMBED_MODEL
-            embedding_dim = int(meta.get("embedding_dim") or "0")
+                if generations is None:
+                    conn.rollback()
+                    try:
+                        conn.executescript("BEGIN IMMEDIATE;\n" + VECTOR_CACHE_SCHEMA_SQL + "COMMIT;")
+                    except sqlite3.OperationalError as exc:
+                        if (exc.sqlite_errorcode & 0xff) != sqlite3.SQLITE_READONLY:
+                            raise
+                        # A legacy read-only database can still be searched without caching.
+                        conn.rollback()
+                    conn.execute("BEGIN")
+                    generations = self._vector_generations(conn)
+                meta = dict(conn.execute(
+                    "SELECT key, value FROM meta WHERE key IN ('embedding_model', 'embedding_dim')"
+                ))
+                model_name = meta.get("embedding_model") or DEFAULT_EMBED_MODEL
+                embedding_dim = int(meta.get("embedding_dim") or "0")
 
-            if (cache is not None and generations is not None
-                    and cache.generations == generations and cache.model_name == model_name
-                    and cache.embedding_dim == embedding_dim):
-                return cache
+                if (cache is not None and generations is not None
+                        and cache.generations == generations and cache.model_name == model_name
+                        and cache.embedding_dim == embedding_dim):
+                    return cache
 
-            if (
-                cache is not None
-                and cache.generations is not None
-                and generations is not None
-                and cache.generations[0] == generations[0]
-            ):
-                ids, matrix, id_to_row = cache.ids, cache.matrix, cache.id_to_row
-                metadata_rows = conn.execute(
-                    """
-                    SELECT id, source_type, conversation_uuid, created_at
-                    FROM chunks WHERE embedding IS NOT NULL
-                    """
-                ).fetchall()
-            else:
-                metadata_rows = conn.execute(
-                    """
-                    SELECT id, source_type, conversation_uuid, created_at, embedding
-                    FROM chunks WHERE embedding IS NOT NULL ORDER BY id
-                    """
-                ).fetchall()
-                ids = np.array([row["id"] for row in metadata_rows], dtype=np.int64)
-                vectors = [np.frombuffer(row["embedding"], dtype=np.float32) for row in metadata_rows]
-                matrix = np.vstack(vectors) if vectors else np.zeros((0, 0), dtype=np.float32)
-                id_to_row = {int(cid): index for index, cid in enumerate(ids)}
+                if (
+                    cache is not None
+                    and cache.generations is not None
+                    and generations is not None
+                    and cache.generations[0] == generations[0]
+                ):
+                    ids, matrix, id_to_row = cache.ids, cache.matrix, cache.id_to_row
+                    metadata_rows = conn.execute(
+                        """
+                        SELECT id, source_type, conversation_uuid, created_at
+                        FROM chunks WHERE embedding IS NOT NULL
+                        """
+                    ).fetchall()
+                else:
+                    metadata_rows = conn.execute(
+                        """
+                        SELECT id, source_type, conversation_uuid, created_at, embedding
+                        FROM chunks WHERE embedding IS NOT NULL ORDER BY id
+                        """
+                    ).fetchall()
+                    ids = np.array([row["id"] for row in metadata_rows], dtype=np.int64)
+                    vectors = [np.frombuffer(row["embedding"], dtype=np.float32) for row in metadata_rows]
+                    matrix = np.vstack(vectors) if vectors else np.zeros((0, 0), dtype=np.float32)
+                    id_to_row = {int(cid): index for index, cid in enumerate(ids)}
 
-        metadata = {
-            row["id"]: (row["source_type"] or "", row["conversation_uuid"] or "", row["created_at"] or "")
-            for row in metadata_rows
-        }
-        cache = VectorCache(generations, model_name, embedding_dim, ids, matrix, id_to_row, metadata)
-        self._vector_cache = cache
-        return cache
+            metadata = {
+                row["id"]: (row["source_type"] or "", row["conversation_uuid"] or "", row["created_at"] or "")
+                for row in metadata_rows
+            }
+            cache = VectorCache(generations, model_name, embedding_dim, ids, matrix, id_to_row, metadata)
+            self._vector_cache = cache
+            return cache
 
     # ------------------------------------------------------------------
     # Conversation lookup & resolution
@@ -1075,7 +1089,7 @@ class MemoryStore:
             with self._connect() as conn:
                 meta = dict(conn.execute(
                     "SELECT key, value FROM meta WHERE key IN "
-                    "('vector_generation', 'embedding_model', 'embedding_dim')"
+                    "('embedding_model', 'embedding_dim', 'built_at')"
                 ))
             model_name = meta.get("embedding_model") or DEFAULT_EMBED_MODEL
             embedding_dim = int(meta.get("embedding_dim") or "0")
@@ -1090,7 +1104,7 @@ class MemoryStore:
                 conn.execute("BEGIN IMMEDIATE")
                 current = dict(conn.execute(
                     "SELECT key, value FROM meta WHERE key IN "
-                    "('vector_generation', 'embedding_model', 'embedding_dim')"
+                    "('embedding_model', 'embedding_dim', 'built_at')"
                 ))
                 if current != meta:
                     conn.rollback()

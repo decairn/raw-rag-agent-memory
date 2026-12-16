@@ -84,6 +84,26 @@ def test_note_write_retries_when_generation_changes_during_embedding(
     assert note["chunks_indexed"] == 1
 
 
+def test_note_write_retries_when_built_at_changes_during_embedding(db_path: Path) -> None:
+    store = MemoryStore(db_path=db_path)
+    attempts = 0
+
+    def rebuild_same_model() -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES ('built_at', '2099-01-01T00:00:00Z')"
+                )
+                conn.commit()
+
+    FakeEmbedder.on_passages = rebuild_same_model
+    note = store.add_memory_note("title", "content")
+    assert attempts == 2
+    assert note["chunks_indexed"] == 1
+
+
 def test_legacy_migration_reads_model_from_final_snapshot(
     db_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

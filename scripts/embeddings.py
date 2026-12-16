@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Iterable
@@ -27,31 +28,36 @@ class EmbeddingEngine:
         self.model_name = model_name
         self.cache_dir = Path(cache_dir)
         self._model = None
+        self._load_lock = threading.Lock()
 
     @property
     def is_e5(self) -> bool:
         return "e5" in self.model_name.lower()
 
     def _ensure_loaded(self):
-        if self._model is None:
-            from fastembed import TextEmbedding
+        model = self._model
+        if model is not None:
+            return model
+        with self._load_lock:
+            if self._model is None:
+                from fastembed import TextEmbedding
 
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
-            if any(self.cache_dir.iterdir()):
-                try:
-                    self._model = TextEmbedding(
-                        model_name=self.model_name,
-                        cache_dir=str(self.cache_dir),
-                        local_files_only=True,
-                    )
-                    return self._model
-                except Exception:
-                    pass
-            self._model = TextEmbedding(
-                model_name=self.model_name,
-                cache_dir=str(self.cache_dir),
-            )
-        return self._model
+                self.cache_dir.mkdir(parents=True, exist_ok=True)
+                if any(self.cache_dir.iterdir()):
+                    try:
+                        self._model = TextEmbedding(
+                            model_name=self.model_name,
+                            cache_dir=str(self.cache_dir),
+                            local_files_only=True,
+                        )
+                        return self._model
+                    except Exception:
+                        pass
+                self._model = TextEmbedding(
+                    model_name=self.model_name,
+                    cache_dir=str(self.cache_dir),
+                )
+            return self._model
 
     def embed_passages(self, texts: Iterable[str], batch_size: int = 64) -> np.ndarray:
         model = self._ensure_loaded()
@@ -84,30 +90,36 @@ class RerankEngine:
         self.model_name = model_name
         self.cache_dir = Path(cache_dir)
         self._model = None
+        self._load_lock = threading.Lock()
+        self._infer_lock = threading.Lock()
 
     def _ensure_loaded(self):
-        if self._model is None:
-            from fastembed.rerank.cross_encoder import TextCrossEncoder
+        model = self._model
+        if model is not None:
+            return model
+        with self._load_lock:
+            if self._model is None:
+                from fastembed.rerank.cross_encoder import TextCrossEncoder
 
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
-            threads = max(4, min(8, (os.cpu_count() or 4)))
-            if any(self.cache_dir.iterdir()):
-                try:
-                    self._model = TextCrossEncoder(
-                        model_name=self.model_name,
-                        cache_dir=str(self.cache_dir),
-                        local_files_only=True,
-                        threads=threads,
-                    )
-                    return self._model
-                except Exception:
-                    pass
-            self._model = TextCrossEncoder(
-                model_name=self.model_name,
-                cache_dir=str(self.cache_dir),
-                threads=threads,
-            )
-        return self._model
+                self.cache_dir.mkdir(parents=True, exist_ok=True)
+                threads = max(4, min(8, (os.cpu_count() or 4)))
+                if any(self.cache_dir.iterdir()):
+                    try:
+                        self._model = TextCrossEncoder(
+                            model_name=self.model_name,
+                            cache_dir=str(self.cache_dir),
+                            local_files_only=True,
+                            threads=threads,
+                        )
+                        return self._model
+                    except Exception:
+                        pass
+                self._model = TextCrossEncoder(
+                    model_name=self.model_name,
+                    cache_dir=str(self.cache_dir),
+                    threads=threads,
+                )
+            return self._model
 
     def rerank(
         self, query: str, passages: list[str], batch_size: int = 8, max_chars: int = 650
@@ -116,7 +128,8 @@ class RerankEngine:
             return []
         model = self._ensure_loaded()
         trimmed = [p[:max_chars] for p in passages]
-        scores = list(model.rerank(query, trimmed, batch_size=batch_size))
+        with self._infer_lock:
+            scores = list(model.rerank(query, trimmed, batch_size=batch_size))
         return [float(s) for s in scores]
 
 

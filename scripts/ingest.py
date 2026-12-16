@@ -305,7 +305,20 @@ def restore_preserved_history(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         return []
     conn.execute("CREATE TEMP TABLE restore_ids AS SELECT uuid FROM preserved_ids WHERE uuid NOT IN (SELECT uuid FROM conversations)")
     conn.execute("INSERT INTO conversations SELECT * FROM preserved_conversations WHERE uuid IN (SELECT uuid FROM restore_ids)")
-    conn.execute("INSERT INTO messages SELECT * FROM preserved_messages WHERE conversation_uuid IN (SELECT uuid FROM restore_ids)")
+    conn.execute("""
+        INSERT INTO messages(
+            uuid, conversation_uuid, parent_message_uuid, seq_index,
+            is_main_branch, main_turn_index, sender, created_at, updated_at,
+            text_clean, thinking, tool_summary, files_json
+        )
+        SELECT
+            uuid, conversation_uuid, parent_message_uuid, seq_index,
+            is_main_branch, main_turn_index, sender, created_at, updated_at,
+            text_clean, thinking, tool_summary, files_json
+        FROM preserved_messages
+        WHERE conversation_uuid IN (SELECT uuid FROM restore_ids)
+        ORDER BY id
+    """)
     attachment_offset = conn.execute("SELECT COALESCE(MAX(id), 0) FROM attachments").fetchone()[0]
     artifact_offset = conn.execute("SELECT COALESCE(MAX(id), 0) FROM extracted_artifacts").fetchone()[0]
     conn.execute("""
