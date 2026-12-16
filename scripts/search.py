@@ -1089,7 +1089,7 @@ class MemoryStore:
             with self._connect() as conn:
                 meta = dict(conn.execute(
                     "SELECT key, value FROM meta WHERE key IN "
-                    "('vector_generation', 'embedding_model', 'embedding_dim')"
+                    "('embedding_model', 'embedding_dim', 'built_at')"
                 ))
             model_name = meta.get("embedding_model") or DEFAULT_EMBED_MODEL
             embedding_dim = int(meta.get("embedding_dim") or "0")
@@ -1104,7 +1104,7 @@ class MemoryStore:
                 conn.execute("BEGIN IMMEDIATE")
                 current = dict(conn.execute(
                     "SELECT key, value FROM meta WHERE key IN "
-                    "('vector_generation', 'embedding_model', 'embedding_dim')"
+                    "('embedding_model', 'embedding_dim', 'built_at')"
                 ))
                 if current != meta:
                     conn.rollback()

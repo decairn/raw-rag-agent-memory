@@ -214,3 +214,83 @@ def test_concurrent_rerank_calls_do_not_overlap_model_inference(tmp_path: Path) 
     outputs = _run_in_threads([call, call])
     assert max_active == 1
     assert outputs == [[0.0, 1.0], [0.0, 1.0]]
+
+
+def test_concurrent_add_memory_note_succeeds_without_retries(
+    seeded_db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    count_lock = threading.Lock()
+    embed_calls = 0
+
+    class DelayedEmbedder:
+        def __init__(self, model_name: str, cache_dir: Path) -> None:
+            self.model_name = model_name
+
+        def embed_passages(self, texts: list[str], batch_size: int = 64) -> np.ndarray:
+            nonlocal embed_calls
+            with count_lock:
+                embed_calls += 1
+            time.sleep(0.08)
+            return np.tile(np.array([1.0, 0.0], dtype=np.float32), (len(texts), 1))
+
+    monkeypatch.setattr("search.EmbeddingEngine", DelayedEmbedder)
+    barrier = threading.Barrier(4)
+
+    def make_writer(idx: int):
+        def write() -> dict:
+            store = MemoryStore(db_path=seeded_db, model_cache_dir=tmp_path / "models")
+            barrier.wait(timeout=5)
+            return store.add_memory_note(f"Note {idx}", f"Body content for note {idx}")
+
+        return write
+
+    results = _run_in_threads([make_writer(i) for i in range(4)])
+    assert len(results) == 4
+    assert embed_calls == 4
+    with sqlite3.connect(seeded_db) as conn:
+        note_count = conn.execute("SELECT COUNT(*) FROM memory_notes").fetchone()[0]
+        chunk_count = conn.execute(
+            "SELECT COUNT(*) FROM chunks WHERE source_type = 'memory_note'"
+        ).fetchone()[0]
+    assert note_count == 4
+    assert chunk_count == 4
+
+
+def test_add_memory_note_ignores_concurrent_chunk_insert_generation_bump(
+    seeded_db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    embed_calls = 0
+
+    class ConcurrentInsertEmbedder:
+        def __init__(self, model_name: str, cache_dir: Path) -> None:
+            self.model_name = model_name
+
+        def embed_passages(self, texts: list[str], batch_size: int = 64) -> np.ndarray:
+            nonlocal embed_calls
+            embed_calls += 1
+            if embed_calls == 1:
+                with sqlite3.connect(seeded_db) as conn:
+                    conn.execute(
+                        "INSERT INTO chunks(source_type, text, embedding) VALUES ('message', 'other', ?)",
+                        (np.array([0.0, 1.0], dtype=np.float32).tobytes(),),
+                    )
+                    conn.commit()
+            return np.tile(np.array([1.0, 0.0], dtype=np.float32), (len(texts), 1))
+
+    monkeypatch.setattr("search.EmbeddingEngine", ConcurrentInsertEmbedder)
+    with sqlite3.connect(seeded_db) as conn:
+        gen_before = conn.execute(
+            "SELECT value FROM meta WHERE key = 'vector_generation'"
+        ).fetchone()[0]
+
+    store = MemoryStore(db_path=seeded_db, model_cache_dir=tmp_path / "models")
+    note = store.add_memory_note("Concurrent note", "Should not retry on vector_generation bump")
+
+    with sqlite3.connect(seeded_db) as conn:
+        gen_after = conn.execute(
+            "SELECT value FROM meta WHERE key = 'vector_generation'"
+        ).fetchone()[0]
+
+    assert note["chunks_indexed"] == 1
+    assert gen_after != gen_before
+    assert embed_calls == 1
