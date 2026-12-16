@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import logging
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,24 +18,149 @@ from runtime_env import configure_blas_threads
 
 configure_blas_threads()
 
-try:
-    from mcp.server.mcpserver import MCPServer as _MCPServer
-except ImportError:
-    from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[no-redef]
-
 from config import (
+    DAEMON_HOST,
+    DAEMON_IDLE_TIMEOUT,
+    DAEMON_PATH,
+    DAEMON_PORT,
+    DAEMON_TOKEN,
     DATA_DIR,
     DB_PATH,
     DEFAULT_RERANK_CANDIDATES,
     DEFAULT_RERANK_MODEL,
     DEFAULT_SYNC_PLATFORMS,
+    DEFAULT_TRANSPORT,
     GLOBAL_RULE_PATH,
     INSTANCE_NAME,
+    MEMORY_HOME,
     MODEL_CACHE_DIR,
     RULE_LIMIT_BYTES,
     RULE_WARN_BYTES,
     SCRIPTS_DIR,
 )
+
+
+def _resolve_idle_timeout(explicit: float | None, *, default_if_unset: float) -> float:
+    if explicit is not None:
+        return float(explicit)
+    if os.environ.get("LOCAL_MEMORY_DAEMON_IDLE_TIMEOUT", "").strip():
+        return DAEMON_IDLE_TIMEOUT
+    return default_if_unset
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Local Raw-RAG Agent Memory MCP server (stdio, streamable-http daemon, or stdio proxy)."
+    )
+    parser.add_argument(
+        "--transport",
+        choices=("stdio", "streamable-http", "proxy"),
+        default=DEFAULT_TRANSPORT,
+        help="Transport mode: stdio (default), streamable-http (shared daemon), or proxy (lightweight stdio bridge).",
+    )
+    parser.add_argument(
+        "--host",
+        default=DAEMON_HOST,
+        help="Daemon bind/connect host (default: 127.0.0.1).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=DAEMON_PORT,
+        help="Daemon port (0 = auto-assign ephemeral port).",
+    )
+    parser.add_argument(
+        "--path",
+        default=DAEMON_PATH,
+        help="Streamable HTTP endpoint path (default: /mcp).",
+    )
+    parser.add_argument(
+        "--idle-timeout",
+        type=float,
+        default=None,
+        help="Auto-exit daemon after N idle seconds (0 = stay running; proxy auto-start defaults to 1800).",
+    )
+    parser.add_argument(
+        "--token",
+        default=DAEMON_TOKEN,
+        help="Bearer token for daemon HTTP auth (default: auto-generated per daemon).",
+    )
+    parser.add_argument(
+        "--no-auth",
+        action="store_true",
+        help="Disable bearer token auth for loopback-only daemon.",
+    )
+    parser.add_argument(
+        "--allow-non-loopback",
+        action="store_true",
+        help="Explicitly allow binding the HTTP daemon to a non-loopback host.",
+    )
+    parser.add_argument(
+        "--state-file",
+        type=Path,
+        default=None,
+        help="Override path to the owner-only daemon state JSON file.",
+    )
+    return parser
+
+
+def _requested_transport(argv: list[str], default: str = DEFAULT_TRANSPORT) -> str:
+    selected = (default or "stdio").strip().lower() or "stdio"
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--transport" and i + 1 < len(argv):
+            selected = argv[i + 1].strip().lower()
+            i += 2
+            continue
+        if arg.startswith("--transport="):
+            selected = arg.split("=", 1)[1].strip().lower()
+        i += 1
+    return selected
+
+
+def _run_proxy_cli(argv: list[str]) -> int:
+    args = _build_arg_parser().parse_args(argv)
+    from daemon import run_stdio_proxy
+
+    try:
+        return run_stdio_proxy(
+            server_script=Path(__file__).resolve(),
+            db_path=DB_PATH,
+            data_dir=DATA_DIR,
+            instance=INSTANCE_NAME,
+            host=args.host,
+            port=args.port,
+            path=args.path,
+            idle_timeout=_resolve_idle_timeout(args.idle_timeout, default_if_unset=1800.0),
+            token=args.token,
+            no_auth=args.no_auth,
+            allow_non_loopback=args.allow_non_loopback,
+            state_file=args.state_file,
+            extra_env={
+                "LOCAL_MEMORY_HOME": str(MEMORY_HOME),
+                "LOCAL_MEMORY_DATA_DIR": str(DATA_DIR),
+                "LOCAL_MEMORY_DB_PATH": str(DB_PATH),
+                "LOCAL_MEMORY_MODEL_CACHE": str(MODEL_CACHE_DIR),
+                "LOCAL_MEMORY_INSTANCE": INSTANCE_NAME,
+            },
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr, flush=True)
+        return 2
+
+
+if __name__ == "__main__":
+    requested_transport = _requested_transport(sys.argv[1:], DEFAULT_TRANSPORT)
+    if requested_transport == "proxy":
+        sys.exit(_run_proxy_cli(sys.argv[1:]))
+
+try:
+    from mcp.server.mcpserver import MCPServer as _MCPServer
+except ImportError:
+    from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[no-redef]
+
+from embeddings import RerankEngine
 from resource_stats import get_memory_stats as get_process_memory_stats, get_storage_stats
 from search import MemoryStore
 from sync_local_agents import sync_local_agents
@@ -408,8 +535,27 @@ def sync_local_conversations(
         force=force,
         quiet=True,
         model_cache_dir=MODEL_CACHE_DIR,
+        embedder_factory=store._get_embedder,
     )
     return _dump(_attach_guard(res))
+
+
+def _get_rerank_queue_stats() -> dict[str, Any]:
+    reranker = getattr(store, "_reranker", None)
+    if reranker is not None:
+        return reranker.queue_stats()
+    return RerankEngine.default_queue_stats()
+
+
+def _handle_daemon_sync(platforms: str | None = None, force: bool = False) -> dict[str, Any]:
+    return sync_local_agents(
+        db_path=DB_PATH,
+        platforms=platforms or DEFAULT_SYNC_PLATFORMS,
+        force=force,
+        quiet=True,
+        model_cache_dir=MODEL_CACHE_DIR,
+        embedder_factory=store._get_embedder,
+    )
 
 
 @mcp.tool()
@@ -427,6 +573,7 @@ def get_memory_stats() -> str:
         "embedding_dim": int(meta.get("embedding_dim") or 0),
         "rerank_model": DEFAULT_RERANK_MODEL,
         "rerank_candidates": DEFAULT_RERANK_CANDIDATES,
+        "rerank_queue": _get_rerank_queue_stats(),
         "built_at": meta.get("built_at"),
         "last_local_sync": meta.get("last_local_sync"),
         "global_rule_path": guard["path"],
@@ -445,7 +592,35 @@ def get_memory_stats() -> str:
     return _dump(payload)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    raw_argv = sys.argv[1:] if argv is None else argv
+    args = _build_arg_parser().parse_args(raw_argv)
+    if args.transport == "proxy":
+        sys.exit(_run_proxy_cli(raw_argv))
+    if args.transport == "streamable-http":
+        from daemon import run_http_daemon
+
+        try:
+            run_http_daemon(
+                mcp_server=mcp,
+                db_path=DB_PATH,
+                data_dir=DATA_DIR,
+                instance=INSTANCE_NAME,
+                host=args.host,
+                port=args.port,
+                path=args.path,
+                idle_timeout=_resolve_idle_timeout(args.idle_timeout, default_if_unset=0.0),
+                token=args.token,
+                no_auth=args.no_auth,
+                allow_non_loopback=args.allow_non_loopback,
+                state_file=args.state_file,
+                sync_handler=_handle_daemon_sync,
+                get_queue_stats=_get_rerank_queue_stats,
+            )
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr, flush=True)
+            sys.exit(2)
+        return
     mcp.run(transport="stdio")
 
 
