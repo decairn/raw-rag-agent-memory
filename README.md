@@ -95,12 +95,50 @@ In keyword search, conversation, source, attachment, and date filters narrow mat
 
 The running server reloads the embedding model when an index rebuild publishes a new vector generation. A rebuild must commit `embedding_model`, `embedding_dim`, `vector_generation`, and the corresponding chunk embeddings together. Memory note writes recheck this metadata before committing and retry if it changes while embeddings are generated.
 
+### `get_memory_stats` fields
+
+The response keeps its existing instance, model, build, sync, global rule, corpus `stats`, and `live_notes_count` fields. An optional `global_memory_warning` appears when the global rules file reaches its warning threshold. `as_of_utc` is the UTC snapshot time used for the usage date windows. New timestamps use RFC 3339 UTC with a trailing `Z`; counts and byte sizes are nonnegative integers.
+
+`usage` is persisted per SQLite database. A search is counted once after an MCP `search_memory` response is serialized, whether its final `results` array is empty or nonempty. Errors and other tools do not count. A nonempty response means retrieval, not proof that the agent used the result in its answer. Existing databases begin tracking when their usage counters are initialized; earlier searches are not inferred.
+
+Tracking stores only aggregate counts and timestamps in the local database. It keeps lifetime totals through index rebuilds and up to 30 daily counts. No queries, results or conversation IDs are saved for analytics. If SQLite cannot record a search, the server logs the failure and still returns the results.
+
+For example, 96 searches with results out of 120 completed searches give an 80% hit rate. Compare the last seven days with the prior seven to see the trend. The current UTC day is still in progress.
+
+| `usage` field | Meaning |
+| :--- | :--- |
+| `tracking_started_at` | UTC time usage counters were initialized. |
+| `searches_total` | Completed searches since tracking began, including empty responses. |
+| `searches_with_results` | Completed searches whose final `results` array contains at least one item. |
+| `searches_without_results` | Completed searches with zero results; this plus `searches_with_results` equals `searches_total`. |
+| `last_search_at` | Latest completed search time, or `null` before the first search. |
+| `last_retrieval_at` | Latest nonempty search time, or `null` before the first retrieval. |
+| `daily_searches` | Exactly 30 UTC dates, oldest first, each with `date` (`YYYY-MM-DD`) and `searches` (both outcomes); missing days have zero. Dates before tracking began have no observed history. |
+| `searches_last_7_days` | Sum of the final seven `daily_searches` entries, including the current partial UTC day. |
+| `searches_prior_7_days` | Sum of the seven entries immediately before the final seven. |
+| `searches_last_30_days` | Sum of all 30 entries. |
+
+`storage` reports current logical file sizes in bytes. Files are counted once across overlapping paths. A known absent file or empty directory contributes `0`; an unreadable or indeterminate measurement is `null`, as is any total that depends on it.
+
+| `storage` field | Meaning |
+| :--- | :--- |
+| `database_bytes` | Main SQLite database file only. |
+| `wal_bytes` | SQLite `-wal` sidecar. |
+| `shm_bytes` | SQLite `-shm` sidecar. |
+| `model_cache_bytes` | Files under the configured embedding and reranker cache, excluding the database and sidecars. |
+| `other_data_bytes` | Remaining files in the data directory, including logs and normalized captures. |
+| `total_data_bytes` | Sum of the preceding five fields, including configured database and cache paths outside the data directory. |
+| `runtime_bytes` | Installed runtime files, including its virtual environment, excluding files counted above; `null` if the runtime cannot be isolated. |
+| `total_install_bytes` | `total_data_bytes + runtime_bytes`, or `null` if either part is unknown. |
+
+`memory.rss_bytes` is the current MCP server process resident memory (working set on Windows), or `null` if unavailable. `memory.private_commit_bytes` is that process's private committed bytes on Windows, or `null` where unsupported. These are separate snapshot measurements; neither includes launcher or child processes, and they should not be added together. Minimum or peak RAM use requires separate measurements during idle, search, reranking, and sync.
+
 ---
 
 ## Resource Footprint
 
 - **Disk**: ~810 MB local ONNX models (bi-encoder + int8 Cross-Encoder, cached once, 100% offline forever) + SQLite DB (~2–3 MB per 100k chars of raw chat history).
-- **RAM**: Lazy-loaded on first semantic search (~0.9–1.2 GB RSS with both ONNX models resident).
+- **RAM**: Models load lazily on first semantic search. Use `get_memory_stats` for this server process's current working set and, on Windows, private committed memory.
 - **Token cost for syncing**: **0 tokens** (native OS scheduler + local ONNX inference).
 
 ---
