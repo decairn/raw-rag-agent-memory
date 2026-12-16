@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +18,7 @@ except ImportError:
     from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[no-redef]
 
 from config import (
+    DATA_DIR,
     DB_PATH,
     DEFAULT_RERANK_CANDIDATES,
     DEFAULT_RERANK_MODEL,
@@ -25,9 +28,12 @@ from config import (
     MODEL_CACHE_DIR,
     RULE_LIMIT_BYTES,
     RULE_WARN_BYTES,
+    SCRIPTS_DIR,
 )
+from resource_stats import get_memory_stats as get_process_memory_stats, get_storage_stats
 from search import MemoryStore
 from sync_local_agents import sync_local_agents
+from usage_stats import get_usage_stats, record_search
 
 mcp = _MCPServer(
     "local-memory",
@@ -138,7 +144,12 @@ def search_memory(
         sort_output=sort_output,
         diverse=diverse,
     )
-    return _dump(_attach_guard(res))
+    response = _dump(_attach_guard(res))
+    try:
+        record_search(DB_PATH, has_results=bool(res["results"]))
+    except Exception:
+        logging.exception("Could not record completed memory search")
+    return response
 
 
 @mcp.tool()
@@ -399,7 +410,8 @@ def sync_local_conversations(
 
 @mcp.tool()
 def get_memory_stats() -> str:
-    """Return database build metadata, embedding/reranker model info, sync timestamp, global rule size guard, and corpus counts."""
+    """Return corpus metadata, search usage, disk footprint, and server process memory."""
+    as_of = datetime.now(timezone.utc)
     meta = store.get_meta()
     stats = json.loads(meta.get("stats_json", "{}")) if meta.get("stats_json") else {}
     guard = check_global_rule_guard()
@@ -419,6 +431,10 @@ def get_memory_stats() -> str:
         "global_rule_warn_bytes": RULE_WARN_BYTES,
         "stats": stats,
         "live_notes_count": store.list_memory_notes(limit=1000)["count"],
+        "as_of_utc": as_of.isoformat().replace("+00:00", "Z"),
+        "usage": get_usage_stats(DB_PATH, now=as_of),
+        "storage": get_storage_stats(DB_PATH, MODEL_CACHE_DIR, DATA_DIR, SCRIPTS_DIR),
+        "memory": get_process_memory_stats(),
     }
     if guard["warning"]:
         payload["global_memory_warning"] = guard["warning"]
