@@ -237,6 +237,84 @@ def refresh_meta_stats(conn: sqlite3.Connection) -> dict[str, Any]:
     return stats
 
 
+_PRESERVED_CONVERSATION_WHERE = """
+            summary LIKE 'antigravity conversation |%'
+               OR summary LIKE 'claude-code conversation |%'
+               OR summary LIKE 'codex conversation |%'
+               OR summary = 'Imported from rescued session HAR + companion transcript'
+"""
+
+_STAGE_COPY_TABLES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "claude_exports",
+        ("id", "kind", "key", "title", "description", "content", "updated_at"),
+    ),
+    (
+        "conversations",
+        (
+            "uuid",
+            "short_id",
+            "name",
+            "summary",
+            "created_at",
+            "updated_at",
+            "message_count",
+            "main_branch_count",
+            "has_branches",
+            "total_text_chars",
+            "attachment_count",
+            "artifact_count",
+        ),
+    ),
+    (
+        "messages",
+        (
+            "id",
+            "uuid",
+            "conversation_uuid",
+            "parent_message_uuid",
+            "seq_index",
+            "is_main_branch",
+            "main_turn_index",
+            "sender",
+            "created_at",
+            "updated_at",
+            "text_clean",
+            "thinking",
+            "tool_summary",
+            "files_json",
+        ),
+    ),
+    (
+        "attachments",
+        (
+            "id",
+            "conversation_uuid",
+            "message_uuid",
+            "seq_index",
+            "file_name",
+            "file_type",
+            "file_size",
+            "extracted_content",
+        ),
+    ),
+    (
+        "extracted_artifacts",
+        (
+            "id",
+            "conversation_uuid",
+            "message_uuid",
+            "tool_name",
+            "title",
+            "file_path",
+            "content",
+            "char_len",
+            "created_at",
+        ),
+    ),
+)
+
+
 def init_db(conn: sqlite3.Connection, preserve_notes: bool = True) -> list[dict[str, Any]]:
     """Recreate the schema inside the transaction that will publish the rebuilt index."""
     if conn.in_transaction:
@@ -251,13 +329,10 @@ def init_db(conn: sqlite3.Connection, preserve_notes: bool = True) -> list[dict[
     history_tables = {"conversations", "messages", "attachments", "extracted_artifacts", "chunks", "meta"}
     snapshot_sql = ""
     if history_tables <= existing_tables:
-        snapshot_sql = """
+        snapshot_sql = f"""
         CREATE TEMP TABLE preserved_ids AS
             SELECT uuid FROM conversations
-            WHERE summary LIKE 'antigravity conversation |%'
-               OR summary LIKE 'claude-code conversation |%'
-               OR summary LIKE 'codex conversation |%'
-               OR summary = 'Imported from rescued session HAR + companion transcript';
+            WHERE {_PRESERVED_CONVERSATION_WHERE};
         CREATE TEMP TABLE preserved_conversations AS SELECT * FROM conversations WHERE uuid IN (SELECT uuid FROM preserved_ids);
         CREATE TEMP TABLE preserved_messages AS SELECT * FROM messages WHERE conversation_uuid IN (SELECT uuid FROM preserved_ids);
         CREATE TEMP TABLE preserved_attachments AS SELECT * FROM attachments WHERE conversation_uuid IN (SELECT uuid FROM preserved_ids);
@@ -686,6 +761,14 @@ def ingest_conversations(
     return chunk_rows, stats
 
 
+def _note_chunk_texts(note: dict[str, Any]) -> list[str]:
+    prefix = f"[Memory Note | {note['category']} | {note['title']}]: "
+    return [
+        f"{prefix}{piece}"
+        for piece in chunk_text(note["content"], max_chars=800, overlap=120)
+    ]
+
+
 def restore_memory_notes(
     conn: sqlite3.Connection, saved_notes: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
@@ -707,8 +790,7 @@ def restore_memory_notes(
             ),
         )
         nid = str(cur.lastrowid)
-        prefix = f"[Memory Note | {note['category']} | {note['title']}]: "
-        for piece in chunk_text(note["content"], max_chars=800, overlap=120):
+        for text in _note_chunk_texts(note):
             chunk_rows.append(
                 {
                     "source_type": "memory_note",
@@ -720,10 +802,111 @@ def restore_memory_notes(
                     "sender": note["source"],
                     "created_at": note["updated_at"],
                     "title": note["title"],
-                    "text": f"{prefix}{piece}",
+                    "text": text,
                 }
             )
     return chunk_rows
+
+
+def _copy_stage_tables(stage: sqlite3.Connection, conn: sqlite3.Connection) -> None:
+    for table, cols in _STAGE_COPY_TABLES:
+        col_list = ", ".join(cols)
+        rows = stage.execute(f"SELECT {col_list} FROM {table}").fetchall()
+        if rows:
+            placeholders = ", ".join(["?"] * len(cols))
+            conn.executemany(
+                f"INSERT INTO {table}({col_list}) VALUES ({placeholders})",
+                rows,
+            )
+
+
+def _snapshot_candidate_texts(
+    conn: sqlite3.Connection,
+    *,
+    preserve_notes: bool,
+    staged_conv_uuids: set[str],
+) -> list[str]:
+    """Read preserved notes and history chunk texts without holding a write lock."""
+    candidate_texts: list[str] = []
+    prev_factory = conn.row_factory
+    try:
+        existing_tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        if preserve_notes and "memory_notes" in existing_tables:
+            conn.row_factory = sqlite3.Row
+            saved_notes = [
+                dict(row)
+                for row in conn.execute("SELECT * FROM memory_notes ORDER BY id").fetchall()
+            ]
+            for note in saved_notes:
+                candidate_texts.extend(_note_chunk_texts(note))
+
+        if {"conversations", "chunks"} <= existing_tables:
+            conn.row_factory = None
+            preserved_rows = conn.execute(
+                f"""
+                SELECT c.conversation_uuid, c.text
+                FROM chunks c
+                JOIN conversations conv ON conv.uuid = c.conversation_uuid
+                WHERE {_PRESERVED_CONVERSATION_WHERE}
+                ORDER BY c.id
+                """
+            ).fetchall()
+            for conv_uuid, text in preserved_rows:
+                if conv_uuid not in staged_conv_uuids:
+                    candidate_texts.append(text)
+    finally:
+        conn.row_factory = prev_factory
+        if conn.in_transaction:
+            conn.rollback()
+    return candidate_texts
+
+
+def _embed_texts_into(
+    engine: EmbeddingEngine,
+    texts: list[str],
+    prepared_embeddings: dict[str, bytes],
+    expected_dim: int = 0,
+    *,
+    log_progress: bool = False,
+) -> int:
+    if not texts:
+        return expected_dim
+    t_emb = time.time()
+    batch_size = 256
+    total = len(texts)
+    embed_dim = expected_dim
+    for start in range(0, total, batch_size):
+        end = min(start + batch_size, total)
+        batch = texts[start:end]
+        mat = engine.embed_passages(batch, batch_size=64)
+        for offset, text in enumerate(batch):
+            blob = mat[offset].tobytes()
+            vec_dim = len(blob) // 4
+            if vec_dim <= 0:
+                raise RuntimeError("Embedding engine returned an empty vector during ingest")
+            if embed_dim == 0:
+                embed_dim = vec_dim
+            elif vec_dim != embed_dim:
+                raise RuntimeError(
+                    f"Inconsistent embedding dimensions produced during ingest: expected {embed_dim}, got {vec_dim}"
+                )
+            prepared_embeddings[text] = blob
+        if log_progress and (end == total or (start // batch_size) % 10 == 0):
+            print(
+                f"[ingest] Embedded {end}/{total} chunks ({100.0 * end / total:.1f}%)",
+                flush=True,
+            )
+    if log_progress:
+        print(
+            f"[ingest] Finished embeddings (dim={embed_dim}) in {time.time() - t_emb:.2f}s",
+            flush=True,
+        )
+    return embed_dim
 
 
 def ensure_private_file(path: Path) -> None:
@@ -750,103 +933,158 @@ def build_database(
     db_path.parent.mkdir(parents=True, exist_ok=True)
     ensure_private_file(db_path)
 
-    conn = sqlite3.connect(str(db_path))
+    stage: sqlite3.Connection | None = None
+    conn: sqlite3.Connection | None = None
     try:
-        saved_notes = init_db(conn, preserve_notes=preserve_notes)
         export_chunks: list[dict[str, Any]] = []
         conv_chunks: list[dict[str, Any]] = []
+        staged_conv_uuids: set[str] = set()
 
         if not init_empty:
+            stage = sqlite3.Connection(":memory:")
+            stage.executescript(SCHEMA_SQL)
             base = Path(export_dir) if export_dir else CONVERSATIONS_JSON.parent
             export_chunks = ingest_claude_exports(
-                conn,
+                stage,
                 memories_dir=base / "memories",
                 projects_dir=base / "projects",
                 artifacts_json=base / "artifacts" / "artifacts.json",
             )
             conv_chunks, _ = ingest_conversations(
-                conn,
+                stage,
                 conversations_json=base / "conversations.json",
                 conversations_zip=base / "conversations-000.zip",
             )
+            staged_conv_uuids = {
+                row[0] for row in stage.execute("SELECT uuid FROM conversations").fetchall()
+            }
 
-        history_chunks = restore_preserved_history(conn)
-        note_chunks = restore_memory_notes(conn, saved_notes)
-        all_chunks = export_chunks + conv_chunks + history_chunks + note_chunks
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("PRAGMA busy_timeout = 30000")
 
-        fts_tokens_list = [tokenize_for_fts(c["text"]) for c in all_chunks]
-        embeddings_blobs: list[bytes | None] = [None] * len(all_chunks)
+        preserved_candidate_texts = _snapshot_candidate_texts(
+            conn,
+            preserve_notes=preserve_notes,
+            staged_conv_uuids=staged_conv_uuids,
+        )
+        candidate_texts = (
+            [c["text"] for c in export_chunks]
+            + [c["text"] for c in conv_chunks]
+            + preserved_candidate_texts
+        )
+        unique_candidate_texts = list(dict.fromkeys(candidate_texts))
+        prepared_fts: dict[str, str] = {
+            text: tokenize_for_fts(text) for text in unique_candidate_texts
+        }
+        prepared_embeddings: dict[str, bytes] = {}
         embed_dim = 0
+        engine: EmbeddingEngine | None = None
 
         if not skip_embeddings:
             engine = EmbeddingEngine(model_name=embed_model, cache_dir=model_cache_dir)
-            if all_chunks:
-                t_emb = time.time()
-                batch_size = 256
-                total = len(all_chunks)
-                for start in range(0, total, batch_size):
-                    end = min(start + batch_size, total)
-                    mat = engine.embed_passages(
-                        [c["text"] for c in all_chunks[start:end]], batch_size=64
-                    )
-                    if embed_dim == 0 and mat.ndim == 2:
-                        embed_dim = int(mat.shape[1])
-                    for offset in range(end - start):
-                        embeddings_blobs[start + offset] = mat[offset].tobytes()
-                    if end == total or (start // batch_size) % 10 == 0:
-                        print(
-                            f"[ingest] Embedded {end}/{total} chunks ({100.0 * end / total:.1f}%)",
-                            flush=True,
-                        )
-                print(
-                    f"[ingest] Finished embeddings (dim={embed_dim}) in {time.time() - t_emb:.2f}s",
-                    flush=True,
+            if unique_candidate_texts:
+                embed_dim = _embed_texts_into(
+                    engine,
+                    unique_candidate_texts,
+                    prepared_embeddings,
+                    expected_dim=0,
+                    log_progress=True,
                 )
             else:
                 # Warm embedder to record dimension cleanly even for --init-empty
                 embed_dim = int(len(engine.embed_query("init")))
 
-        conn.executemany(
-            """
-            INSERT INTO chunks(
-                source_type, source_id, conversation_uuid, conversation_name,
-                message_uuid, message_index, sender, created_at, title, text,
-                fts_tokens, embedding
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (
-                    c["source_type"],
-                    c["source_id"],
-                    c["conversation_uuid"],
-                    c["conversation_name"],
-                    c["message_uuid"],
-                    c["message_index"],
-                    c["sender"],
-                    c["created_at"],
-                    c["title"],
-                    c["text"],
-                    fts_tokens_list[i],
-                    embeddings_blobs[i],
-                )
-                for i, c in enumerate(all_chunks)
-            ],
-        )
+        for attempt in range(4):
+            saved_notes = init_db(conn, preserve_notes=preserve_notes)
+            if stage is not None:
+                _copy_stage_tables(stage, conn)
 
-        built_at = datetime.now(timezone.utc).isoformat()
-        conn.executemany(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
-            [
-                ("embedding_model", embed_model),
-                ("embedding_dim", str(embed_dim)),
-                ("built_at", built_at),
-            ],
+            history_chunks = restore_preserved_history(conn)
+            note_chunks = restore_memory_notes(conn, saved_notes)
+            all_chunks = export_chunks + conv_chunks + history_chunks + note_chunks
+
+            missing_fts_texts = list(
+                dict.fromkeys(c["text"] for c in all_chunks if c["text"] not in prepared_fts)
+            )
+            missing_emb_texts = (
+                []
+                if skip_embeddings
+                else list(
+                    dict.fromkeys(
+                        c["text"] for c in all_chunks if c["text"] not in prepared_embeddings
+                    )
+                )
+            )
+
+            if missing_emb_texts:
+                conn.rollback()
+                if attempt == 3:
+                    raise RuntimeError(
+                        "Database contents changed repeatedly during rebuild embedding; retry build_database"
+                    )
+                for text in missing_fts_texts:
+                    prepared_fts[text] = tokenize_for_fts(text)
+                assert engine is not None
+                embed_dim = _embed_texts_into(
+                    engine,
+                    missing_emb_texts,
+                    prepared_embeddings,
+                    expected_dim=embed_dim,
+                    log_progress=False,
+                )
+                continue
+
+            for text in missing_fts_texts:
+                prepared_fts[text] = tokenize_for_fts(text)
+
+            conn.executemany(
+                """
+                INSERT INTO chunks(
+                    source_type, source_id, conversation_uuid, conversation_name,
+                    message_uuid, message_index, sender, created_at, title, text,
+                    fts_tokens, embedding
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        c["source_type"],
+                        c["source_id"],
+                        c["conversation_uuid"],
+                        c["conversation_name"],
+                        c["message_uuid"],
+                        c["message_index"],
+                        c["sender"],
+                        c["created_at"],
+                        c["title"],
+                        c["text"],
+                        prepared_fts[c["text"]],
+                        prepared_embeddings[c["text"]] if not skip_embeddings else None,
+                    )
+                    for c in all_chunks
+                ],
+            )
+
+            built_at = datetime.now(timezone.utc).isoformat()
+            conn.executemany(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                [
+                    ("embedding_model", embed_model),
+                    ("embedding_dim", str(embed_dim)),
+                    ("built_at", built_at),
+                ],
+            )
+            stats = refresh_meta_stats(conn)
+            conn.commit()
+            return stats
+
+        raise RuntimeError(
+            "Database contents changed repeatedly during rebuild embedding; retry build_database"
         )
-        stats = refresh_meta_stats(conn)
-        conn.commit()
-        return stats
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
+        if stage is not None:
+            stage.close()
 
 
 def main() -> None:
