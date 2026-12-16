@@ -12,6 +12,10 @@ from typing import Any
 # Ensure sibling modules resolve cleanly regardless of caller's CWD
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from runtime_env import configure_blas_threads
+
+configure_blas_threads()
+
 try:
     from mcp.server.mcpserver import MCPServer as _MCPServer
 except ImportError:

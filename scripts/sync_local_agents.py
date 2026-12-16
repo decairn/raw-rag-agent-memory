@@ -25,6 +25,10 @@ else:
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from runtime_env import configure_blas_threads
+
+configure_blas_threads()
+
 from config import (
     DATA_DIR,
     DB_PATH,

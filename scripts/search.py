@@ -12,9 +12,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import numpy as np
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+from runtime_env import configure_blas_threads
+
+configure_blas_threads()
+
+import numpy as np
 
 from config import (
     DB_PATH,
