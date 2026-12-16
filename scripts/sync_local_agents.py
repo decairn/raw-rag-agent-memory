@@ -13,6 +13,7 @@ import sqlite3
 import stat
 import sys
 import time
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,8 @@ from config import (
     MAX_ARTIFACT_INDEX_CHARS,
     MAX_MSG_INDEX_CHARS,
     MODEL_CACHE_DIR,
+    default_orca_antigravity_sessions_dir,
+    parse_antigravity_dirs,
 )
 from embeddings import EmbeddingEngine
 from ingest import refresh_meta_stats
@@ -117,7 +120,7 @@ def _iter_matching_files(
 
 def _call_discover(
     fn: Any,
-    root_dir: Path | None,
+    root_dir: Path | str | Sequence[Path | str] | None,
     errors: list[dict[str, str]],
 ) -> list[dict[str, Any]]:
     try:
@@ -144,10 +147,15 @@ def _is_markdown_name(name: str) -> bool:
 
 def _load_antigravity_summaries(agy_dir: Path) -> dict[str, dict[str, Any]]:
     summaries_db = agy_dir / "conversation_summaries.db"
+    conn: sqlite3.Connection | None = None
     try:
         if not summaries_db.exists():
             return {}
-        conn = sqlite3.connect(f"file:{summaries_db}?mode=ro", uri=True, timeout=5.0)
+        conn = sqlite3.connect(
+            f"{summaries_db.resolve().as_uri()}?mode=ro",
+            uri=True,
+            timeout=5.0,
+        )
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
             """
@@ -156,10 +164,123 @@ def _load_antigravity_summaries(agy_dir: Path) -> dict[str, dict[str, Any]]:
             FROM conversation_summaries
             """
         ).fetchall()
-        conn.close()
         return {r["conversation_id"]: dict(r) for r in rows}
     except (sqlite3.Error, OSError):
         return {}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def _resolve_antigravity_roots(
+    agy_dir: Path | str | Sequence[Path | str] | None = None,
+) -> list[Path]:
+    if agy_dir is not None:
+        raw_entries = [agy_dir] if isinstance(agy_dir, (str, os.PathLike)) else agy_dir
+        roots: list[Path] = []
+        for entry in raw_entries:
+            if isinstance(entry, str):
+                cleaned = entry.strip()
+                if not cleaned:
+                    continue
+                roots.append(Path(cleaned).expanduser())
+            else:
+                roots.append(Path(entry).expanduser())
+        return roots
+    configured = parse_antigravity_dirs()
+    if configured:
+        return list(configured)
+    return [
+        Path.home() / ".gemini" / "antigravity",
+        default_orca_antigravity_sessions_dir(),
+    ]
+
+
+def _stat_dir_status(
+    path: Path,
+    *,
+    errors: list[dict[str, str]] | None = None,
+) -> str:
+    try:
+        st = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing"
+    except OSError as exc:
+        _record_fs_error(errors, "antigravity", _error_path(exc, path), exc)
+        return "error"
+    return "dir" if stat.S_ISDIR(st.st_mode) else "other"
+
+
+def _expand_antigravity_brain_dirs(
+    candidates: Sequence[Path],
+    *,
+    errors: list[dict[str, str]] | None = None,
+) -> list[tuple[Path, Path]]:
+    pairs: list[tuple[Path, Path]] = []
+    seen: set[str] = set()
+
+    def _add_pair(agy_root: Path, brain_dir: Path) -> None:
+        try:
+            resolved = brain_dir.resolve()
+        except OSError:
+            resolved = brain_dir
+        key = os.path.normcase(str(resolved))
+        if key not in seen:
+            seen.add(key)
+            pairs.append((agy_root, brain_dir))
+
+    for candidate in candidates:
+        if _stat_dir_status(candidate, errors=errors) != "dir":
+            continue
+
+        # Case A: standard Antigravity root containing brain/
+        direct_brain = candidate / "brain"
+        direct_status = _stat_dir_status(direct_brain, errors=errors)
+        if direct_status == "dir":
+            _add_pair(candidate, direct_brain)
+            continue
+        if direct_status == "error":
+            continue
+
+        # Case B: direct brain/ directory (keep parent so sibling summaries DB loads)
+        is_brain_dir = (
+            candidate.name.lower() == "brain"
+            if sys.platform == "win32"
+            else candidate.name == "brain"
+        )
+        if is_brain_dir:
+            _add_pair(candidate.parent, candidate)
+            continue
+
+        # Case C: session container (e.g. .../orca/agy-sessions) holding <session>/brain/
+        try:
+            children = sorted(candidate.iterdir())
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            _record_fs_error(errors, "antigravity", _error_path(exc, candidate), exc)
+            continue
+
+        for child in children:
+            if _stat_dir_status(child, errors=errors) != "dir":
+                continue
+            child_brain = child / "brain"
+            if _stat_dir_status(child_brain, errors=errors) == "dir":
+                _add_pair(child, child_brain)
+
+    return pairs
+
+
+def _antigravity_item_rank(item: dict[str, Any]) -> tuple[int, int, int]:
+    sig = item["sig"]
+    return (
+        int(sig["mtime_ns"]),
+        1 if sig["file"] == "transcript_full.jsonl" else 0,
+        int(sig["size"]),
+    )
 
 
 def _format_agy_workspace(workspace_uris: str, project_id: str) -> str:
@@ -190,69 +311,72 @@ def _extract_agy_user_text(raw: str) -> str:
 
 
 def discover_antigravity_chats(
-    agy_dir: Path | None = None,
+    agy_dir: Path | str | Sequence[Path | str] | None = None,
     *,
     errors: list[dict[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
-    agy_root = agy_dir or (Path.home() / ".gemini" / "antigravity")
-    brain_dir = agy_root / "brain"
-    try:
-        if not brain_dir.exists():
-            return []
-        conv_dirs = sorted(brain_dir.iterdir())
-    except OSError as exc:
-        _record_fs_error(errors, "antigravity", brain_dir, exc)
-        return []
+    roots = _resolve_antigravity_roots(agy_dir)
+    brain_dirs = _expand_antigravity_brain_dirs(roots, errors=errors)
+    items_by_id: dict[str, dict[str, Any]] = {}
 
-    summaries = _load_antigravity_summaries(agy_root)
-    items: list[dict[str, Any]] = []
-    for conv_dir in conv_dirs:
-        cid = conv_dir.name
+    for agy_root, brain_dir in brain_dirs:
         try:
-            if not conv_dir.is_dir():
-                continue
+            conv_dirs = sorted(brain_dir.iterdir())
+        except (FileNotFoundError, NotADirectoryError):
+            continue
         except OSError as exc:
-            _record_fs_error(errors, "antigravity", conv_dir, exc, conv_id=cid)
+            _record_fs_error(errors, "antigravity", _error_path(exc, brain_dir), exc)
             continue
-        if len(cid) < 32 or "-" not in cid:
+
+        if not conv_dirs:
             continue
-        meta = summaries.get(cid, {})
-        if (
-            int(meta.get("nesting_depth") or 0) > 0
-            or (meta.get("parent_conversation_id") or "").strip()
-            or (meta.get("agent_name") or "").strip()
-        ):
-            continue
-        logs = conv_dir / ".system_generated" / "logs"
-        failed_path = conv_dir
-        try:
-            tpath = logs / "transcript_full.jsonl"
-            failed_path = tpath
+        summaries = _load_antigravity_summaries(agy_root)
+        for conv_dir in conv_dirs:
+            cid = conv_dir.name
             try:
-                st = tpath.stat()
-            except FileNotFoundError:
-                tpath = logs / "transcript.jsonl"
+                if not conv_dir.is_dir():
+                    continue
+            except OSError as exc:
+                _record_fs_error(errors, "antigravity", conv_dir, exc, conv_id=cid)
+                continue
+            if len(cid) < 32 or "-" not in cid:
+                continue
+            meta = summaries.get(cid, {})
+            if (
+                int(meta.get("nesting_depth") or 0) > 0
+                or (meta.get("parent_conversation_id") or "").strip()
+                or (meta.get("agent_name") or "").strip()
+            ):
+                continue
+            logs = conv_dir / ".system_generated" / "logs"
+            failed_path = conv_dir
+            try:
+                tpath = logs / "transcript_full.jsonl"
                 failed_path = tpath
                 try:
                     st = tpath.stat()
                 except FileNotFoundError:
+                    tpath = logs / "transcript.jsonl"
+                    failed_path = tpath
+                    try:
+                        st = tpath.stat()
+                    except FileNotFoundError:
+                        continue
+                if st.st_size == 0:
                     continue
-            if st.st_size == 0:
+                md_sigs: list[list[Any]] = []
+                failed_path = conv_dir
+                for md in sorted(p for p in conv_dir.iterdir() if _is_markdown_name(p.name)):
+                    failed_path = md
+                    md_st = md.stat()
+                    if not stat.S_ISREG(md_st.st_mode):
+                        continue
+                    md_sigs.append([md.name, md_st.st_mtime_ns, md_st.st_size])
+            except OSError as exc:
+                _record_fs_error(errors, "antigravity", failed_path, exc, conv_id=cid)
                 continue
-            md_sigs: list[list[Any]] = []
-            failed_path = conv_dir
-            for md in sorted(p for p in conv_dir.iterdir() if _is_markdown_name(p.name)):
-                failed_path = md
-                md_st = md.stat()
-                if not stat.S_ISREG(md_st.st_mode):
-                    continue
-                md_sigs.append([md.name, md_st.st_mtime_ns, md_st.st_size])
-        except OSError as exc:
-            _record_fs_error(errors, "antigravity", failed_path, exc, conv_id=cid)
-            continue
-        ws = _format_agy_workspace(str(meta.get("workspace_uris") or ""), str(meta.get("project_id") or ""))
-        items.append(
-            {
+            ws = _format_agy_workspace(str(meta.get("workspace_uris") or ""), str(meta.get("project_id") or ""))
+            item = {
                 "platform": "antigravity",
                 "prefix": "AGY",
                 "conv_id": cid,
@@ -262,8 +386,11 @@ def discover_antigravity_chats(
                 "conv_dir": conv_dir,
                 "sig": {"file": tpath.name, "mtime_ns": st.st_mtime_ns, "size": st.st_size, "md": md_sigs},
             }
-        )
-    return items
+            existing = items_by_id.get(cid)
+            if existing is None or _antigravity_item_rank(item) > _antigravity_item_rank(existing):
+                items_by_id[cid] = item
+
+    return list(items_by_id.values())
 
 
 def parse_antigravity_item(item: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -919,7 +1046,7 @@ def sync_local_agents(
     force: bool = False,
     quiet: bool = False,
     model_cache_dir: Path = MODEL_CACHE_DIR,
-    antigravity_dir: Path | None = None,
+    antigravity_dir: Path | str | Sequence[Path | str] | None = None,
     claude_dir: Path | None = None,
     codex_dir: Path | None = None,
 ) -> dict[str, Any]:

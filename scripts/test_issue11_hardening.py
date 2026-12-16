@@ -66,6 +66,7 @@ def test_database_and_sidecar_are_owner_only(tmp_path, monkeypatch):
 
 
 def test_cron_quotes_apostrophes_and_escapes_percent_without_installing(tmp_path, monkeypatch):
+    monkeypatch.delenv("LOCAL_MEMORY_ANTIGRAVITY_DIRS", raising=False)
     home = tmp_path / "O'Brien 100% memory"
     scripts = home / "scripts"
     monkeypatch.setattr(scheduler, "MEMORY_HOME", home)

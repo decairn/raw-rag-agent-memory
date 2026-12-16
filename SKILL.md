@@ -112,14 +112,22 @@ LOCAL_MEMORY_HOME="$MEMORY_HOME" \
 ### Phase 5: Sync Local Agent Conversations & Install Background Scheduler
 
 1. Run an immediate initial sync across all detected local agents
-   (`antigravity`, `claude-code`, `codex`):
+   (`antigravity`, `claude-code`, `codex`). For Antigravity, sync automatically
+   scans both `~/.gemini/antigravity` and Orca-hosted `agy-sessions/*/brain`
+   (`%APPDATA%\orca\agy-sessions` on Windows, `~/Library/Application Support/orca/agy-sessions`
+   on macOS, `$XDG_CONFIG_HOME/orca/agy-sessions` or `~/.config/orca/agy-sessions`
+   on Linux). To override those defaults, set `LOCAL_MEMORY_ANTIGRAVITY_DIRS` to an
+   OS path-separator-delimited list (`;` on Windows, `:` on POSIX) of standard
+   Antigravity roots, direct `brain/` directories, or session container directories:
    ```bash
    HF_HUB_OFFLINE=1 LOCAL_MEMORY_HOME="$MEMORY_HOME" \
    "$MEMORY_HOME/memory_mcp/.venv/bin/python" "$MEMORY_HOME/memory_mcp/sync_local_agents.py" --platforms auto
    ```
 2. Install the zero-token periodic background sync (every 15 minutes via macOS
-   LaunchAgent, Linux cron, or Windows Task Scheduler). On macOS or Linux, run
-   the following command.
+   LaunchAgent, Linux cron, or Windows Task Scheduler). If
+   `LOCAL_MEMORY_ANTIGRAVITY_DIRS` is set in the environment at install time,
+   `install_scheduler.py` forwards it to the scheduled job on all three platforms.
+   On macOS or Linux, run the following command.
    ```bash
    LOCAL_MEMORY_HOME="$MEMORY_HOME" \
    "$MEMORY_HOME/memory_mcp/.venv/bin/python" "$MEMORY_HOME/memory_mcp/install_scheduler.py" --interval 900 --platforms auto
@@ -156,8 +164,9 @@ Task Scheduler creates `raw-rag-agent-memory-sync-<user SID>` by default for the
 current account. It uses the virtual environment's `pythonw.exe` to run
 offline without opening a console while that account is signed in. The task
 uses the `LOCAL_MEMORY_*` settings captured at install time.
-Set any overrides, such as `LOCAL_MEMORY_DB_PATH` or
-`LOCAL_MEMORY_MODEL_CACHE`, before running the installer. Re-run it to update
+Set any overrides, such as `LOCAL_MEMORY_DB_PATH`,
+`LOCAL_MEMORY_MODEL_CACHE`, or `LOCAL_MEMORY_ANTIGRAVITY_DIRS`, before running
+the installer. Re-run it to update
 the existing task when the settings, runtime location, or `--platforms`
 selection change. The interval defaults to 900 seconds and supports values
 from 60 seconds to 31 days. The first scheduled run is one interval after
