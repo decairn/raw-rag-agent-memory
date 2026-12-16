@@ -18,6 +18,7 @@ memory.db-journal
 
 # Python environments and test output
 .venv/
+.venv-gpu/
 __pycache__/
 *.pyc
 .pytest_cache/

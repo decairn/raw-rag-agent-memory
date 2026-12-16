@@ -138,6 +138,24 @@ For example, 96 searches with results out of 120 completed searches give an 80% 
 
 ---
 
+## Optional GPU inference
+
+The standard installation stays CPU-only. To opt in, run this once from the checkout with `uv` available:
+
+```sh
+python scripts/install_gpu.py auto
+```
+
+The installer detects the GPU before selecting a package. It chooses DirectML for Windows NVIDIA, AMD and Intel adapters, and CUDA for Linux NVIDIA. On other hardware it leaves the standard installation alone. Use `cuda` or `directml` in place of `auto` to select a build explicitly. A GPU can be slower for quantized models, so compare warm searches on your own hardware.
+
+The installer creates `scripts/.venv-gpu` alongside `scripts/.venv`. It includes one ONNX Runtime distribution. Running `uv sync` inside the GPU environment would restore the CPU dependency. Recreate the GPU environment when dependencies change. For a managed copy, run the installer alongside the installed `server.py` instead.
+
+Restart the shared daemon after installation. Proxies running from the adjacent `.venv` automatically launch the daemon with the completed GPU environment. For standalone use or a custom destination (optional second argument), launch `server.py` with the GPU environment's Python directly. All clients sharing a daemon use the settings of the process that started it.
+
+- `LOCAL_MEMORY_USE_GPU=auto` (default) or `true` enables compatible installed providers. Set `false` to force CPU and skip hardware detection.
+- `LOCAL_MEMORY_PROVIDERS` optionally restricts the order, for example `CUDAExecutionProvider,DmlExecutionProvider`. The runtime checks platform, hardware vendor and installed providers before loading either model. It also recognizes compatible TensorRT, ROCm, MIGraphX and CoreML providers in custom environments. CPU is always the final fallback.
+- If GPU inference fails, the affected model retries on CPU. After a hybrid search, check `get_memory_stats.inference` for the live `embedder` and `reranker` sessions. Each entry reports `model_name`, `loaded` and `providers`. An empty list means no instance exists. ONNX can run individual operations on CPU even when a GPU provider is active.
+
 ## Shared Local Daemon & Multi-Agent Scaling
 
 By default, `scripts/server.py` runs over `stdio` (one process per MCP client). When running multiple concurrent coding agents against the same `memory.db`, you can share a single warm ONNX daemon instead of duplicating ~0.9–1.2 GB of model RAM per session:

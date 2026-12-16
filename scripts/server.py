@@ -160,7 +160,7 @@ try:
 except ImportError:
     from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[no-redef]
 
-from embeddings import RerankEngine
+from embeddings import RerankEngine, inference_stats
 from resource_stats import get_memory_stats as get_process_memory_stats, get_storage_stats
 from search import MemoryStore
 from sync_local_agents import sync_local_agents
@@ -574,6 +574,7 @@ def get_memory_stats() -> str:
         "rerank_model": DEFAULT_RERANK_MODEL,
         "rerank_candidates": DEFAULT_RERANK_CANDIDATES,
         "rerank_queue": _get_rerank_queue_stats(),
+        "inference": inference_stats(),
         "built_at": meta.get("built_at"),
         "last_local_sync": meta.get("last_local_sync"),
         "global_rule_path": guard["path"],

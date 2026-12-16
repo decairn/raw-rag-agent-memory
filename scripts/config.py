@@ -38,6 +38,11 @@ DEFAULT_RERANK_MODEL = os.environ.get(
     "BAAI/bge-reranker-v2-m3-int8",
 )
 
+# Inference provider preferences are read at model launch by inference_providers.
+# "auto" enables compatible installed GPU providers; false forces CPU only.
+DEFAULT_USE_GPU = "auto"
+DEFAULT_PROVIDERS = ""
+
 DEFAULT_RERANK_CANDIDATES = int(
     os.environ.get("LOCAL_MEMORY_RERANK_CANDIDATES", "36")
 )
