@@ -364,6 +364,7 @@ def built_env(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     }
 
 
+@pytest.mark.requires_models
 def test_har_audit_and_merge(built_env: dict[str, Path]) -> None:
     missing = audit_missing_session_chats(
         conversations_json=built_env["export_dir"] / "conversations.json"
@@ -422,6 +423,7 @@ def test_har_audit_and_merge(built_env: dict[str, Path]) -> None:
     assert res["attachments"] == 1
 
 
+@pytest.mark.requires_models
 def test_raw_rag_search_wal_reload_and_multi_agent_sync(built_env: dict[str, Path]) -> None:
     store = MemoryStore(db_path=built_env["db_path"], model_cache_dir=MODEL_CACHE_DIR)
 
@@ -523,6 +525,7 @@ def test_isolated_scheduler_identifiers() -> None:
     assert c_log == "sync_local_agents_codex.log"
 
 
+@pytest.mark.requires_models
 def test_continuation_artifacts_and_living_notes(built_env: dict[str, Path]) -> None:
     store = MemoryStore(db_path=built_env["db_path"], model_cache_dir=MODEL_CACHE_DIR)
 
@@ -572,6 +575,7 @@ def test_global_rule_size_guard(tmp_path: Path) -> None:
     assert "21,500" in warn["warning"]
 
 
+@pytest.mark.requires_models
 def test_mcp_stdio_server_protocol(built_env: dict[str, Path], tmp_path: Path) -> None:
     rule_file = tmp_path / "RULES.md"
     rule_file.write_text("x" * 21_200, encoding="utf-8")
