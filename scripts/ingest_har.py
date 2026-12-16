@@ -219,6 +219,59 @@ def events_to_messages_and_artifacts(
     return messages, list(artifacts_map.values())
 
 
+def _har_message_chunk_texts(name: str, message: dict[str, Any]) -> list[str]:
+    txt_idx = (
+        message["text_clean"][:MAX_MSG_INDEX_CHARS]
+        if MAX_MSG_INDEX_CHARS > 0
+        else message["text_clean"]
+    )
+    if not txt_idx:
+        return []
+    prefix = f"[{name}] ({message['created_at'][:10]}, {message['sender']}): "
+    return [f"{prefix}{piece}" for piece in chunk_text(txt_idx, max_chars=800, overlap=120)]
+
+
+def _har_attachment_chunk_texts(name: str, attachment: dict[str, Any]) -> list[str]:
+    prefix = f"[{name} | Transcript: {attachment['file_name']}]: "
+    return [
+        f"{prefix}{piece}"
+        for piece in chunk_text(attachment["extracted_content"], max_chars=850, overlap=120)
+    ]
+
+
+def _har_artifact_chunk_texts(name: str, artifact: dict[str, Any]) -> list[str]:
+    ext = Path(artifact["file_path"]).suffix.lower() if artifact["file_path"] else ""
+    if ext not in (".md", ".txt", ".tex", ""):
+        return []
+    prefix = f"[{name} | Artifact: {artifact['title']}] ({artifact['created_at'][:10]}): "
+    return [
+        f"{prefix}{piece}"
+        for piece in chunk_text(artifact["content"][:25_000], max_chars=850, overlap=120)
+    ]
+
+
+def _embed_har_texts_into(
+    embedder: EmbeddingEngine,
+    texts: list[str],
+    prepared_embeddings: dict[str, bytes],
+    expected_dim: int = 0,
+) -> int:
+    dim = expected_dim
+    for start in range(0, len(texts), 256):
+        end = min(start + 256, len(texts))
+        batch = texts[start:end]
+        mat = embedder.embed_passages(batch, batch_size=64)
+        for i, text in enumerate(batch):
+            blob = mat[i].tobytes()
+            vec_dim = len(blob) // 4
+            if dim == 0:
+                dim = vec_dim
+            elif vec_dim != dim:
+                raise RuntimeError("Inconsistent embedding dimensions produced during HAR merge")
+            prepared_embeddings[text] = blob
+    return dim
+
+
 def merge_supplement_chat(
     db_path: Path,
     conv_uuid: str,
@@ -306,73 +359,157 @@ def merge_supplement_chat(
     ensure_private_file(Path(db_path))
     conn = sqlite3.connect(str(db_path), timeout=30.0)
     try:
-        model_row = conn.execute("SELECT value FROM meta WHERE key = 'embedding_model'").fetchone()
-        model_name = model_row[0] if model_row else DEFAULT_EMBED_MODEL
+        # Read-only snapshot without holding any write lock during tokenization/embedding.
+        index_meta = dict(
+            conn.execute(
+                "SELECT key, value FROM meta WHERE key IN ('embedding_model', 'embedding_dim', 'built_at')"
+            ).fetchall()
+        )
+        existing_uuids_snap = {
+            row[0]
+            for row in conn.execute(
+                "SELECT uuid FROM messages WHERE conversation_uuid = ?", (conv_uuid,)
+            ).fetchall()
+        }
+        existing_attachments_snap = {
+            (row[0], row[1])
+            for row in conn.execute(
+                "SELECT file_name, extracted_content FROM attachments WHERE conversation_uuid = ?",
+                (conv_uuid,),
+            ).fetchall()
+        }
+        existing_artifacts_snap = {
+            (row[0], row[1], row[2], row[3])
+            for row in conn.execute(
+                """SELECT message_uuid, tool_name, file_path, content
+                   FROM extracted_artifacts WHERE conversation_uuid = ?""",
+                (conv_uuid,),
+            ).fetchall()
+        }
+        if conn.in_transaction:
+            conn.rollback()
+
+        candidate_texts: list[str] = []
+        seen_uuids = set(existing_uuids_snap)
+        for m in messages:
+            if m["uuid"] in seen_uuids:
+                continue
+            seen_uuids.add(m["uuid"])
+            candidate_texts.extend(_har_message_chunk_texts(name, m))
+
+        seen_attachments = set(existing_attachments_snap)
+        for att in txt_attachments:
+            att_key = (att["file_name"], att["extracted_content"])
+            if att_key in seen_attachments:
+                continue
+            seen_attachments.add(att_key)
+            candidate_texts.extend(_har_attachment_chunk_texts(name, att))
+
+        seen_artifacts = set(existing_artifacts_snap)
+        for art in artifacts:
+            art_key = (art["message_uuid"], art["tool_name"], art["file_path"], art["content"])
+            if art_key in seen_artifacts:
+                continue
+            seen_artifacts.add(art_key)
+            candidate_texts.extend(_har_artifact_chunk_texts(name, art))
+
+        t0 = time.time()
+        model_name = index_meta.get("embedding_model") or DEFAULT_EMBED_MODEL
         embedder = EmbeddingEngine(model_name=model_name, cache_dir=model_cache_dir)
 
-        total_text_chars = sum(len(m["text_clean"]) for m in messages)
-        conn.execute(
-            """
-            INSERT INTO conversations(
-                uuid, short_id, name, summary, created_at, updated_at,
-                message_count, main_branch_count, has_branches,
-                total_text_chars, attachment_count, artifact_count
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
-            ON CONFLICT(uuid) DO NOTHING
-            """,
-            (
-                conv_uuid,
-                short_id,
-                name,
-                "Imported from rescued session HAR + companion transcript",
-                created_at,
-                updated_at,
-                len(messages),
-                len(messages),
-                total_text_chars,
-                len(txt_attachments),
-                len(artifacts),
-            ),
+        unique_candidates = list(dict.fromkeys(candidate_texts))
+        prepared_fts: dict[str, str] = {
+            text: tokenize_for_fts(text) for text in unique_candidates
+        }
+        prepared_embeddings: dict[str, bytes] = {}
+        actual_dim = _embed_har_texts_into(
+            embedder, unique_candidates, prepared_embeddings, expected_dim=0
         )
 
+        total_text_chars = sum(len(m["text_clean"]) for m in messages)
         chunk_rows: list[dict[str, Any]] = []
-        existing_uuids = {row[0] for row in conn.execute(
-            "SELECT uuid FROM messages WHERE conversation_uuid = ?", (conv_uuid,)
-        )}
-        for m in messages:
-            if m["uuid"] in existing_uuids:
-                continue
-            existing_uuids.add(m["uuid"])
-            turn_idx = m["seq_num"]
+        counts = (0, created_at, updated_at, 0)
+        attachment_count = 0
+        artifact_count = 0
+        stats: dict[str, Any] = {}
+
+        for attempt in range(4):
+            conn.execute("BEGIN IMMEDIATE")
+            current_meta = dict(
+                conn.execute(
+                    "SELECT key, value FROM meta WHERE key IN ('embedding_model', 'embedding_dim', 'built_at')"
+                ).fetchall()
+            )
+            if (
+                current_meta.get("embedding_model"),
+                current_meta.get("built_at"),
+            ) != (
+                index_meta.get("embedding_model"),
+                index_meta.get("built_at"),
+            ):
+                conn.rollback()
+                raise RuntimeError(
+                    "Embedding index changed while HAR vectors were prepared; retry merge"
+                )
+
             conn.execute(
                 """
-                INSERT INTO messages(
-                    uuid, conversation_uuid, parent_message_uuid, seq_index,
-                    is_main_branch, main_turn_index, sender, created_at, updated_at,
-                    text_clean, thinking, tool_summary, files_json
-                ) VALUES (?, ?, NULL, ?, 1, ?, ?, ?, ?, ?, ?, ?, '[]')
+                INSERT INTO conversations(
+                    uuid, short_id, name, summary, created_at, updated_at,
+                    message_count, main_branch_count, has_branches,
+                    total_text_chars, attachment_count, artifact_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                ON CONFLICT(uuid) DO NOTHING
                 """,
                 (
-                    m["uuid"],
                     conv_uuid,
-                    turn_idx,
-                    turn_idx,
-                    m["sender"],
-                    m["created_at"],
-                    m["created_at"],
-                    m["text_clean"],
-                    m["thinking"],
-                    json.dumps(m["tool_summary"], ensure_ascii=False),
+                    short_id,
+                    name,
+                    "Imported from rescued session HAR + companion transcript",
+                    created_at,
+                    updated_at,
+                    len(messages),
+                    len(messages),
+                    total_text_chars,
+                    len(txt_attachments),
+                    len(artifacts),
                 ),
             )
-            txt_idx = (
-                m["text_clean"][:MAX_MSG_INDEX_CHARS]
-                if MAX_MSG_INDEX_CHARS > 0
-                else m["text_clean"]
-            )
-            if txt_idx:
-                prefix = f"[{name}] ({m['created_at'][:10]}, {m['sender']}): "
-                for piece in chunk_text(txt_idx, max_chars=800, overlap=120):
+
+            chunk_rows = []
+            existing_uuids = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT uuid FROM messages WHERE conversation_uuid = ?", (conv_uuid,)
+                )
+            }
+            for m in messages:
+                if m["uuid"] in existing_uuids:
+                    continue
+                existing_uuids.add(m["uuid"])
+                turn_idx = m["seq_num"]
+                conn.execute(
+                    """
+                    INSERT INTO messages(
+                        uuid, conversation_uuid, parent_message_uuid, seq_index,
+                        is_main_branch, main_turn_index, sender, created_at, updated_at,
+                        text_clean, thinking, tool_summary, files_json
+                    ) VALUES (?, ?, NULL, ?, 1, ?, ?, ?, ?, ?, ?, ?, '[]')
+                    """,
+                    (
+                        m["uuid"],
+                        conv_uuid,
+                        turn_idx,
+                        turn_idx,
+                        m["sender"],
+                        m["created_at"],
+                        m["created_at"],
+                        m["text_clean"],
+                        m["thinking"],
+                        json.dumps(m["tool_summary"], ensure_ascii=False),
+                    ),
+                )
+                for text in _har_message_chunk_texts(name, m):
                     chunk_rows.append(
                         {
                             "source_type": "message",
@@ -384,87 +521,83 @@ def merge_supplement_chat(
                             "sender": m["sender"],
                             "created_at": m["created_at"],
                             "title": name,
-                            "text": f"{prefix}{piece}",
+                            "text": text,
                         }
                     )
 
-        # A partial import may begin in the middle of a conversation.
-        first_msg_uuid = conn.execute(
-            "SELECT uuid FROM messages WHERE conversation_uuid = ? ORDER BY created_at, seq_index, id LIMIT 1",
-            (conv_uuid,),
-        ).fetchone()[0]
-        for att in txt_attachments:
-            if conn.execute(
-                "SELECT 1 FROM attachments WHERE conversation_uuid = ? AND file_name = ? AND extracted_content = ?",
-                (conv_uuid, att["file_name"], att["extracted_content"]),
-            ).fetchone():
-                continue
-            cur = conn.execute(
-                """
-                INSERT INTO attachments(
-                    conversation_uuid, message_uuid, seq_index,
-                    file_name, file_type, file_size, extracted_content
-                ) VALUES (?, ?, 0, ?, ?, ?, ?)
-                """,
-                (
-                    conv_uuid,
-                    first_msg_uuid,
-                    att["file_name"],
-                    att["file_type"],
-                    att["file_size"],
-                    att["extracted_content"],
-                ),
-            )
-            att_id = str(cur.lastrowid)
-            prefix = f"[{name} | Transcript: {att['file_name']}]: "
-            for piece in chunk_text(att["extracted_content"], max_chars=850, overlap=120):
-                chunk_rows.append(
-                    {
-                        "source_type": "attachment",
-                        "source_id": att_id,
-                        "conversation_uuid": conv_uuid,
-                        "conversation_name": name,
-                        "message_uuid": first_msg_uuid,
-                        "message_index": 1,
-                        "sender": "human",
-                        "created_at": updated_at,
-                        "title": f"{name} — {att['file_name']}",
-                        "text": f"{prefix}{piece}",
-                    }
+            # A partial import may begin in the middle of a conversation.
+            first_msg_uuid = conn.execute(
+                "SELECT uuid FROM messages WHERE conversation_uuid = ? ORDER BY created_at, seq_index, id LIMIT 1",
+                (conv_uuid,),
+            ).fetchone()[0]
+            for att in txt_attachments:
+                if conn.execute(
+                    "SELECT 1 FROM attachments WHERE conversation_uuid = ? AND file_name = ? AND extracted_content = ?",
+                    (conv_uuid, att["file_name"], att["extracted_content"]),
+                ).fetchone():
+                    continue
+                cur = conn.execute(
+                    """
+                    INSERT INTO attachments(
+                        conversation_uuid, message_uuid, seq_index,
+                        file_name, file_type, file_size, extracted_content
+                    ) VALUES (?, ?, 0, ?, ?, ?, ?)
+                    """,
+                    (
+                        conv_uuid,
+                        first_msg_uuid,
+                        att["file_name"],
+                        att["file_type"],
+                        att["file_size"],
+                        att["extracted_content"],
+                    ),
                 )
+                att_id = str(cur.lastrowid)
+                for text in _har_attachment_chunk_texts(name, att):
+                    chunk_rows.append(
+                        {
+                            "source_type": "attachment",
+                            "source_id": att_id,
+                            "conversation_uuid": conv_uuid,
+                            "conversation_name": name,
+                            "message_uuid": first_msg_uuid,
+                            "message_index": 1,
+                            "sender": "human",
+                            "created_at": updated_at,
+                            "title": f"{name} — {att['file_name']}",
+                            "text": text,
+                        }
+                    )
 
-        for art in artifacts:
-            body = art["content"]
-            if conn.execute(
-                """SELECT 1 FROM extracted_artifacts
-                   WHERE conversation_uuid = ? AND message_uuid = ? AND tool_name = ?
-                     AND file_path = ? AND content = ?""",
-                (conv_uuid, art["message_uuid"], art["tool_name"], art["file_path"], body),
-            ).fetchone():
-                continue
-            cur = conn.execute(
-                """
-                INSERT INTO extracted_artifacts(
-                    conversation_uuid, message_uuid, tool_name,
-                    title, file_path, content, char_len, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    conv_uuid,
-                    art["message_uuid"],
-                    art["tool_name"],
-                    art["title"],
-                    art["file_path"],
-                    body,
-                    len(body),
-                    art["created_at"],
-                ),
-            )
-            eart_id = str(cur.lastrowid)
-            ext = Path(art["file_path"]).suffix.lower() if art["file_path"] else ""
-            if ext in (".md", ".txt", ".tex", ""):
-                prefix = f"[{name} | Artifact: {art['title']}] ({art['created_at'][:10]}): "
-                for piece in chunk_text(body[:25_000], max_chars=850, overlap=120):
+            for art in artifacts:
+                body = art["content"]
+                if conn.execute(
+                    """SELECT 1 FROM extracted_artifacts
+                       WHERE conversation_uuid = ? AND message_uuid = ? AND tool_name = ?
+                         AND file_path = ? AND content = ?""",
+                    (conv_uuid, art["message_uuid"], art["tool_name"], art["file_path"], body),
+                ).fetchone():
+                    continue
+                cur = conn.execute(
+                    """
+                    INSERT INTO extracted_artifacts(
+                        conversation_uuid, message_uuid, tool_name,
+                        title, file_path, content, char_len, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        conv_uuid,
+                        art["message_uuid"],
+                        art["tool_name"],
+                        art["title"],
+                        art["file_path"],
+                        body,
+                        len(body),
+                        art["created_at"],
+                    ),
+                )
+                eart_id = str(cur.lastrowid)
+                for text in _har_artifact_chunk_texts(name, art):
                     chunk_rows.append(
                         {
                             "source_type": "extracted_artifact",
@@ -476,113 +609,137 @@ def merge_supplement_chat(
                             "sender": "assistant",
                             "created_at": art["created_at"],
                             "title": f"{name} — {art['title']}",
-                            "text": f"{prefix}{piece}",
+                            "text": text,
                         }
                     )
 
-        # Reorder recovered turns when an earlier page arrives after a later one.
-        ordered = conn.execute(
-            "SELECT uuid FROM messages WHERE conversation_uuid = ? AND is_main_branch = 1 ORDER BY created_at, seq_index, id",
-            (conv_uuid,),
-        ).fetchall()
-        for idx, (message_uuid,) in enumerate(ordered):
-            conn.execute(
-                """UPDATE messages SET seq_index = ?, main_turn_index = ?
-                   WHERE uuid = ? AND (seq_index != ? OR main_turn_index IS NOT ?)""",
-                (idx, idx + 1, message_uuid, idx, idx + 1),
-            )
-            conn.execute(
-                """UPDATE chunks SET message_index = ? WHERE conversation_uuid = ?
-                   AND message_uuid = ? AND source_type = 'message' AND message_index IS NOT ?""",
-                (idx + 1, conv_uuid, message_uuid, idx + 1),
-            )
-        message_indices = {row[0]: idx + 1 for idx, row in enumerate(ordered)}
-        for chunk in chunk_rows:
-            if chunk["source_type"] == "message":
-                chunk["message_index"] = message_indices[chunk["message_uuid"]]
-
-        t0 = time.time()
-        fts_list = [tokenize_for_fts(c["text"]) for c in chunk_rows]
-        blobs: list[bytes] = []
-        for start in range(0, len(chunk_rows), 256):
-            end = min(start + 256, len(chunk_rows))
-            mat = embedder.embed_passages([c["text"] for c in chunk_rows[start:end]], batch_size=64)
-            for i in range(end - start):
-                blobs.append(mat[i].tobytes())
-
-        if blobs:
-            actual_dim = len(blobs[0]) // 4
-            if any(len(b) // 4 != actual_dim for b in blobs):
-                raise RuntimeError("Inconsistent embedding dimensions produced during HAR merge")
-            if actual_dim > 0:
-                meta_rows = dict(
-                    conn.execute(
-                        "SELECT key, value FROM meta WHERE key IN ('embedding_dim', 'embedding_model')"
-                    )
+            # Reorder recovered turns when an earlier page arrives after a later one.
+            ordered = conn.execute(
+                "SELECT uuid FROM messages WHERE conversation_uuid = ? AND is_main_branch = 1 ORDER BY created_at, seq_index, id",
+                (conv_uuid,),
+            ).fetchall()
+            for idx, (message_uuid,) in enumerate(ordered):
+                conn.execute(
+                    """UPDATE messages SET seq_index = ?, main_turn_index = ?
+                       WHERE uuid = ? AND (seq_index != ? OR main_turn_index IS NOT ?)""",
+                    (idx, idx + 1, message_uuid, idx, idx + 1),
                 )
-                existing_dim = int(meta_rows.get("embedding_dim") or "0")
-                if existing_dim == 0:
-                    conn.execute(
-                        "INSERT OR REPLACE INTO meta(key, value) VALUES ('embedding_dim', ?)",
-                        (str(actual_dim),),
-                    )
-                    if not meta_rows.get("embedding_model"):
-                        conn.execute(
-                            "INSERT OR REPLACE INTO meta(key, value) VALUES ('embedding_model', ?)",
-                            (model_name,),
-                        )
-                elif existing_dim != actual_dim:
+                conn.execute(
+                    """UPDATE chunks SET message_index = ? WHERE conversation_uuid = ?
+                       AND message_uuid = ? AND source_type = 'message' AND message_index IS NOT ?""",
+                    (idx + 1, conv_uuid, message_uuid, idx + 1),
+                )
+            message_indices = {row[0]: idx + 1 for idx, row in enumerate(ordered)}
+            for chunk in chunk_rows:
+                if chunk["source_type"] == "message":
+                    chunk["message_index"] = message_indices[chunk["message_uuid"]]
+
+            missing_emb_texts = list(
+                dict.fromkeys(
+                    c["text"] for c in chunk_rows if c["text"] not in prepared_embeddings
+                )
+            )
+            if missing_emb_texts:
+                conn.rollback()
+                if attempt == 3:
                     raise RuntimeError(
-                        f"Embedding dimension mismatch: index expects {existing_dim}, got {actual_dim}"
+                        "Database contents changed repeatedly during HAR embedding; retry merge"
                     )
-
-        conn.executemany(
-            """
-            INSERT INTO chunks(
-                source_type, source_id, conversation_uuid, conversation_name,
-                message_uuid, message_index, sender, created_at, title, text,
-                fts_tokens, embedding
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (
-                    c["source_type"],
-                    c["source_id"],
-                    c["conversation_uuid"],
-                    c["conversation_name"],
-                    c["message_uuid"],
-                    c["message_index"],
-                    c["sender"],
-                    c["created_at"],
-                    c["title"],
-                    c["text"],
-                    fts_list[i],
-                    blobs[i],
+                for text in missing_emb_texts:
+                    if text not in prepared_fts:
+                        prepared_fts[text] = tokenize_for_fts(text)
+                actual_dim = _embed_har_texts_into(
+                    embedder, missing_emb_texts, prepared_embeddings, expected_dim=actual_dim
                 )
-                for i, c in enumerate(chunk_rows)
-            ],
-        )
-        counts = conn.execute(
-            """SELECT COUNT(*), MIN(created_at), MAX(created_at), COALESCE(SUM(LENGTH(text_clean)), 0)
-               FROM messages WHERE conversation_uuid = ?""", (conv_uuid,)
-        ).fetchone()
-        attachment_count = conn.execute(
-            "SELECT COUNT(*) FROM attachments WHERE conversation_uuid = ?", (conv_uuid,)
-        ).fetchone()[0]
-        artifact_count = conn.execute(
-            "SELECT COUNT(*) FROM extracted_artifacts WHERE conversation_uuid = ?", (conv_uuid,)
-        ).fetchone()[0]
-        main_branch_count = conn.execute(
-            "SELECT COUNT(*) FROM messages WHERE conversation_uuid = ? AND is_main_branch = 1", (conv_uuid,)
-        ).fetchone()[0]
-        conn.execute(
-            """UPDATE conversations SET message_count = ?, main_branch_count = ?,
-               created_at = ?, updated_at = ?, total_text_chars = ?, attachment_count = ?, artifact_count = ?
-               WHERE uuid = ?""",
-            (counts[0], main_branch_count, counts[1], counts[2], counts[3], attachment_count, artifact_count, conv_uuid),
-        )
-        stats = refresh_meta_stats(conn)
-        conn.commit()
+                continue
+
+            for c in chunk_rows:
+                if c["text"] not in prepared_fts:
+                    prepared_fts[c["text"]] = tokenize_for_fts(c["text"])
+
+            if chunk_rows:
+                chunk_dims = {len(prepared_embeddings[c["text"]]) // 4 for c in chunk_rows}
+                if len(chunk_dims) > 1:
+                    conn.rollback()
+                    raise RuntimeError("Inconsistent embedding dimensions produced during HAR merge")
+                publish_dim = next(iter(chunk_dims), 0)
+                if publish_dim > 0:
+                    existing_dim = int(current_meta.get("embedding_dim") or "0")
+                    if existing_dim == 0:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO meta(key, value) VALUES ('embedding_dim', ?)",
+                            (str(publish_dim),),
+                        )
+                        if not current_meta.get("embedding_model"):
+                            conn.execute(
+                                "INSERT OR REPLACE INTO meta(key, value) VALUES ('embedding_model', ?)",
+                                (model_name,),
+                            )
+                    elif existing_dim != publish_dim:
+                        conn.rollback()
+                        raise RuntimeError(
+                            f"Embedding dimension mismatch: index expects {existing_dim}, got {publish_dim}"
+                        )
+
+            conn.executemany(
+                """
+                INSERT INTO chunks(
+                    source_type, source_id, conversation_uuid, conversation_name,
+                    message_uuid, message_index, sender, created_at, title, text,
+                    fts_tokens, embedding
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        c["source_type"],
+                        c["source_id"],
+                        c["conversation_uuid"],
+                        c["conversation_name"],
+                        c["message_uuid"],
+                        c["message_index"],
+                        c["sender"],
+                        c["created_at"],
+                        c["title"],
+                        c["text"],
+                        prepared_fts[c["text"]],
+                        prepared_embeddings[c["text"]],
+                    )
+                    for c in chunk_rows
+                ],
+            )
+            counts = conn.execute(
+                """SELECT COUNT(*), MIN(created_at), MAX(created_at), COALESCE(SUM(LENGTH(text_clean)), 0)
+                   FROM messages WHERE conversation_uuid = ?""",
+                (conv_uuid,),
+            ).fetchone()
+            attachment_count = conn.execute(
+                "SELECT COUNT(*) FROM attachments WHERE conversation_uuid = ?", (conv_uuid,)
+            ).fetchone()[0]
+            artifact_count = conn.execute(
+                "SELECT COUNT(*) FROM extracted_artifacts WHERE conversation_uuid = ?", (conv_uuid,)
+            ).fetchone()[0]
+            main_branch_count = conn.execute(
+                "SELECT COUNT(*) FROM messages WHERE conversation_uuid = ? AND is_main_branch = 1",
+                (conv_uuid,),
+            ).fetchone()[0]
+            conn.execute(
+                """UPDATE conversations SET message_count = ?, main_branch_count = ?,
+                   created_at = ?, updated_at = ?, total_text_chars = ?, attachment_count = ?, artifact_count = ?
+                   WHERE uuid = ?""",
+                (
+                    counts[0],
+                    main_branch_count,
+                    counts[1],
+                    counts[2],
+                    counts[3],
+                    attachment_count,
+                    artifact_count,
+                    conv_uuid,
+                ),
+            )
+            stats = refresh_meta_stats(conn)
+            conn.commit()
+            break
     finally:
         conn.close()
 

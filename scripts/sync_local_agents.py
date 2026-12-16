@@ -5,9 +5,12 @@ from __future__ import annotations
 import argparse
 import errno
 import hashlib
+import inspect
 import json
+import os
 import re
 import sqlite3
+import stat
 import sys
 import time
 from datetime import datetime, timezone
@@ -62,6 +65,78 @@ def _stable_uuid(prefix: str, raw_id: str) -> str:
     return f"{digest[:8]}-{digest[8:12]}-{digest[12:16]}-{digest[16:20]}-{digest[20:32]}"
 
 
+def _record_fs_error(
+    errors: list[dict[str, str]] | None,
+    platform: str,
+    path: Path,
+    exc: OSError,
+    *,
+    conv_id: str = "",
+) -> None:
+    if errors is not None:
+        errors.append(
+            {
+                "platform": platform,
+                "conv_id": conv_id,
+                "path": str(path),
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        )
+
+
+def _error_path(exc: OSError, fallback: Path) -> Path:
+    if isinstance(exc.filename, (str, bytes, os.PathLike)) and exc.filename:
+        return Path(os.fsdecode(exc.filename))
+    return fallback
+
+
+def _iter_matching_files(
+    root: Path,
+    suffix: str,
+    *,
+    platform: str,
+    errors: list[dict[str, str]] | None = None,
+) -> list[Path]:
+    matches: list[Path] = []
+
+    def _on_walk_error(exc: OSError) -> None:
+        _record_fs_error(errors, platform, _error_path(exc, root), exc)
+
+    try:
+        for dirpath, dirnames, filenames in os.walk(root, onerror=_on_walk_error, followlinks=False):
+            dirnames.sort()
+            base = Path(dirpath)
+            for filename in filenames:
+                if filename.endswith(suffix):
+                    matches.append(base / filename)
+    except OSError as exc:
+        _record_fs_error(errors, platform, _error_path(exc, root), exc)
+
+    return sorted(matches)
+
+
+def _call_discover(
+    fn: Any,
+    root_dir: Path | None,
+    errors: list[dict[str, str]],
+) -> list[dict[str, Any]]:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return fn(root_dir)
+    errors_param = params.get("errors")
+    if (
+        (errors_param is not None and errors_param.kind != inspect.Parameter.POSITIONAL_ONLY)
+        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    ):
+        return fn(root_dir, errors=errors)
+    return fn(root_dir)
+
+
+def _is_markdown_name(name: str) -> bool:
+    return name.lower().endswith(".md") if sys.platform == "win32" else name.endswith(".md")
+
+
 # ======================================================================
 # Adapter 1: Antigravity (Primary)
 # ======================================================================
@@ -69,9 +144,9 @@ def _stable_uuid(prefix: str, raw_id: str) -> str:
 
 def _load_antigravity_summaries(agy_dir: Path) -> dict[str, dict[str, Any]]:
     summaries_db = agy_dir / "conversation_summaries.db"
-    if not summaries_db.exists():
-        return {}
     try:
+        if not summaries_db.exists():
+            return {}
         conn = sqlite3.connect(f"file:{summaries_db}?mode=ro", uri=True, timeout=5.0)
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
@@ -83,7 +158,7 @@ def _load_antigravity_summaries(agy_dir: Path) -> dict[str, dict[str, Any]]:
         ).fetchall()
         conn.close()
         return {r["conversation_id"]: dict(r) for r in rows}
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         return {}
 
 
@@ -114,18 +189,31 @@ def _extract_agy_user_text(raw: str) -> str:
     return stripped
 
 
-def discover_antigravity_chats(agy_dir: Path | None = None) -> list[dict[str, Any]]:
+def discover_antigravity_chats(
+    agy_dir: Path | None = None,
+    *,
+    errors: list[dict[str, str]] | None = None,
+) -> list[dict[str, Any]]:
     agy_root = agy_dir or (Path.home() / ".gemini" / "antigravity")
     brain_dir = agy_root / "brain"
-    if not brain_dir.exists():
+    try:
+        if not brain_dir.exists():
+            return []
+        conv_dirs = sorted(brain_dir.iterdir())
+    except OSError as exc:
+        _record_fs_error(errors, "antigravity", brain_dir, exc)
         return []
 
     summaries = _load_antigravity_summaries(agy_root)
     items: list[dict[str, Any]] = []
-    for conv_dir in sorted(brain_dir.iterdir()):
-        if not conv_dir.is_dir():
-            continue
+    for conv_dir in conv_dirs:
         cid = conv_dir.name
+        try:
+            if not conv_dir.is_dir():
+                continue
+        except OSError as exc:
+            _record_fs_error(errors, "antigravity", conv_dir, exc, conv_id=cid)
+            continue
         if len(cid) < 32 or "-" not in cid:
             continue
         meta = summaries.get(cid, {})
@@ -136,17 +224,32 @@ def discover_antigravity_chats(agy_dir: Path | None = None) -> list[dict[str, An
         ):
             continue
         logs = conv_dir / ".system_generated" / "logs"
-        tpath = logs / "transcript_full.jsonl"
-        if not tpath.exists():
-            tpath = logs / "transcript.jsonl"
-        if not tpath.exists() or tpath.stat().st_size == 0:
+        failed_path = conv_dir
+        try:
+            tpath = logs / "transcript_full.jsonl"
+            failed_path = tpath
+            try:
+                st = tpath.stat()
+            except FileNotFoundError:
+                tpath = logs / "transcript.jsonl"
+                failed_path = tpath
+                try:
+                    st = tpath.stat()
+                except FileNotFoundError:
+                    continue
+            if st.st_size == 0:
+                continue
+            md_sigs: list[list[Any]] = []
+            failed_path = conv_dir
+            for md in sorted(p for p in conv_dir.iterdir() if _is_markdown_name(p.name)):
+                failed_path = md
+                md_st = md.stat()
+                if not stat.S_ISREG(md_st.st_mode):
+                    continue
+                md_sigs.append([md.name, md_st.st_mtime_ns, md_st.st_size])
+        except OSError as exc:
+            _record_fs_error(errors, "antigravity", failed_path, exc, conv_id=cid)
             continue
-        st = tpath.stat()
-        md_sigs = [
-            [md.name, md.stat().st_mtime_ns, md.stat().st_size]
-            for md in sorted(conv_dir.glob("*.md"))
-            if md.is_file()
-        ]
         ws = _format_agy_workspace(str(meta.get("workspace_uris") or ""), str(meta.get("project_id") or ""))
         items.append(
             {
@@ -237,8 +340,9 @@ def parse_antigravity_item(item: dict[str, Any]) -> tuple[list[dict[str, Any]], 
                     pending_thinking, pending_tools = [], []
 
     artifacts: list[dict[str, Any]] = []
-    for md in sorted(conv_dir.glob("*.md")):
-        if not md.is_file():
+    for md in sorted(p for p in conv_dir.iterdir() if _is_markdown_name(p.name)):
+        md_st = md.stat()
+        if not stat.S_ISREG(md_st.st_mode):
             continue
         body = md.read_text(encoding="utf-8", errors="replace").strip()
         if len(body) >= 80:
@@ -248,7 +352,7 @@ def parse_antigravity_item(item: dict[str, Any]) -> tuple[list[dict[str, Any]], 
                     "title": md.name,
                     "file_path": str(md),
                     "content": body,
-                    "created_at": _iso_from_mtime(md),
+                    "created_at": datetime.fromtimestamp(md_st.st_mtime, tz=timezone.utc).isoformat(),
                 }
             )
     return messages, artifacts
@@ -259,16 +363,30 @@ def parse_antigravity_item(item: dict[str, Any]) -> tuple[list[dict[str, Any]], 
 # ======================================================================
 
 
-def discover_claude_code_chats(claude_dir: Path | None = None) -> list[dict[str, Any]]:
+def discover_claude_code_chats(
+    claude_dir: Path | None = None,
+    *,
+    errors: list[dict[str, str]] | None = None,
+) -> list[dict[str, Any]]:
     root = (claude_dir or (Path.home() / ".claude")) / "projects"
-    if not root.exists():
+    try:
+        if not root.exists():
+            return []
+    except OSError as exc:
+        _record_fs_error(errors, "claude-code", root, exc)
         return []
     items: list[dict[str, Any]] = []
-    for jf in sorted(root.rglob("*.jsonl")):
-        if jf.name.startswith("agent-") or jf.stat().st_size == 0:
+    for jf in _iter_matching_files(root, ".jsonl", platform="claude-code", errors=errors):
+        if jf.name.startswith("agent-"):
             continue
-        st = jf.stat()
         cid = _stable_uuid("cc", jf.stem)
+        try:
+            st = jf.stat()
+        except OSError as exc:
+            _record_fs_error(errors, "claude-code", jf, exc, conv_id=cid)
+            continue
+        if st.st_size == 0:
+            continue
         ws = jf.parent.name.strip("-").split("-")[-1] or jf.parent.name
         items.append(
             {
@@ -342,16 +460,28 @@ def parse_claude_code_item(item: dict[str, Any]) -> tuple[list[dict[str, Any]], 
 # ======================================================================
 
 
-def discover_codex_chats(codex_dir: Path | None = None) -> list[dict[str, Any]]:
+def discover_codex_chats(
+    codex_dir: Path | None = None,
+    *,
+    errors: list[dict[str, str]] | None = None,
+) -> list[dict[str, Any]]:
     root = (codex_dir or (Path.home() / ".codex")) / "sessions"
-    if not root.exists():
+    try:
+        if not root.exists():
+            return []
+    except OSError as exc:
+        _record_fs_error(errors, "codex", root, exc)
         return []
     items: list[dict[str, Any]] = []
-    for jf in sorted(root.rglob("*.jsonl")):
-        if jf.stat().st_size == 0:
-            continue
-        st = jf.stat()
+    for jf in _iter_matching_files(root, ".jsonl", platform="codex", errors=errors):
         cid = _stable_uuid("cdx", jf.stem)
+        try:
+            st = jf.stat()
+        except OSError as exc:
+            _record_fs_error(errors, "codex", jf, exc, conv_id=cid)
+            continue
+        if st.st_size == 0:
+            continue
         items.append(
             {
                 "platform": "codex",
@@ -823,12 +953,21 @@ def sync_local_agents(
             return {"status": "skipped_locked", "message": "Another sync is already running."}
 
         discovered: list[dict[str, Any]] = []
+        skipped_errors: list[dict[str, str]] = []
         if "antigravity" in want:
-            discovered.extend(discover_antigravity_chats(antigravity_dir))
+            discovered.extend(_call_discover(discover_antigravity_chats, antigravity_dir, skipped_errors))
         if "claude-code" in want:
-            discovered.extend(discover_claude_code_chats(claude_dir))
+            discovered.extend(_call_discover(discover_claude_code_chats, claude_dir, skipped_errors))
         if "codex" in want:
-            discovered.extend(discover_codex_chats(codex_dir))
+            discovered.extend(_call_discover(discover_codex_chats, codex_dir, skipped_errors))
+        if skipped_errors and not quiet:
+            for err in skipped_errors:
+                label = err["conv_id"][:8] or Path(err["path"]).name or err["path"]
+                print(
+                    f"[sync] warning: skipped {err['platform']} {label}: {err['error']}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
         conn = sqlite3.connect(str(db_path), timeout=30.0)
         try:
@@ -861,7 +1000,19 @@ def sync_local_agents(
                     skipped_unchanged += 1
                     continue
 
-                messages, artifacts = parsers[item["platform"]](item)
+                try:
+                    messages, artifacts = parsers[item["platform"]](item)
+                except OSError as exc:
+                    err_path = _error_path(exc, Path(item.get("path", "")))
+                    _record_fs_error(skipped_errors, item["platform"], err_path, exc, conv_id=cid)
+                    if not quiet:
+                        print(
+                            f"[sync] warning: skipped {item['platform']} {cid[:8]} "
+                            f"({err_path.name or err_path}): {type(exc).__name__}: {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    continue
                 if not messages and not artifacts:
                     sync_state[cid] = sig
                     continue
@@ -939,6 +1090,8 @@ def sync_local_agents(
         "elapsed_seconds": round(time.time() - t0, 2),
         "synced_count": len(synced),
         "skipped_unchanged": skipped_unchanged,
+        "skipped_errors": len(skipped_errors),
+        "errors": skipped_errors,
         "synced": synced,
         "updated_stats": stats,
     }
@@ -962,12 +1115,13 @@ def main() -> None:
     res = sync_local_agents(
         db_path=args.db, platforms=args.platforms, force=args.force, quiet=args.quiet
     )
-    if not args.quiet or res.get("synced_count", 0) > 0:
+    if not args.quiet or res.get("synced_count", 0) > 0 or res.get("skipped_errors", 0) > 0:
+        err_suffix = f" errors={res['skipped_errors']}" if res.get("skipped_errors", 0) > 0 else ""
         print(
             f"[sync] {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} "
             f"status={res['status']} synced={res.get('synced_count', 0)} "
             f"unchanged={res.get('skipped_unchanged', 0)} "
-            f"elapsed={res.get('elapsed_seconds', 0)}s",
+            f"elapsed={res.get('elapsed_seconds', 0)}s{err_suffix}",
             flush=True,
         )
 

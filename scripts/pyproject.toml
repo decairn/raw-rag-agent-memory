@@ -14,3 +14,9 @@ dependencies = [
 dev = [
     "pytest>=8.0.0",
 ]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+markers = [
+    "requires_models: tests that require cached ONNX embedding or reranker models",
+]
