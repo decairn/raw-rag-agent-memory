@@ -10,9 +10,15 @@ import time
 from pathlib import Path
 from typing import Iterable
 
-import numpy as np
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+from runtime_env import configure_blas_threads
+
+configure_blas_threads()
+
+import numpy as np
 
 from config import DEFAULT_EMBED_MODEL, DEFAULT_RERANK_MODEL, MODEL_CACHE_DIR
 
@@ -79,6 +85,19 @@ class EmbeddingEngine:
         return arr
 
 
+from typing import Any
+
+from config import RERANK_MAX_QUEUE, RERANK_QUEUE_TIMEOUT, RERANK_THREADS
+
+
+class RerankQueueFullError(RuntimeError):
+    """Raised when the bounded Cross-Encoder rerank queue has no free slots."""
+
+
+class RerankQueueTimeoutError(TimeoutError):
+    """Raised when a queued Cross-Encoder rerank request times out waiting for inference."""
+
+
 class RerankEngine:
     """Lazy-loading local ONNX Cross-Encoder reranker (arXiv:2610.30755 Raw-RAG stage 2)."""
 
@@ -86,12 +105,33 @@ class RerankEngine:
         self,
         model_name: str = DEFAULT_RERANK_MODEL,
         cache_dir: Path = MODEL_CACHE_DIR,
+        threads: int | None = None,
+        max_queue: int = RERANK_MAX_QUEUE,
+        queue_timeout: float = RERANK_QUEUE_TIMEOUT,
     ) -> None:
         self.model_name = model_name
         self.cache_dir = Path(cache_dir)
+        self.threads = (
+            int(threads)
+            if (threads is not None and int(threads) > 0)
+            else (
+                RERANK_THREADS
+                if RERANK_THREADS > 0
+                else max(4, min(8, (os.cpu_count() or 4)))
+            )
+        )
+        self.max_queue = max(1, int(max_queue))
+        self.queue_timeout = max(0.01, float(queue_timeout))
         self._model = None
         self._load_lock = threading.Lock()
         self._infer_lock = threading.Lock()
+        self._queue_slots = threading.BoundedSemaphore(self.max_queue)
+        self._stats_lock = threading.Lock()
+        self._active = 0
+        self._queued = 0
+        self._completed = 0
+        self._rejected = 0
+        self._timed_out = 0
 
     def _ensure_loaded(self):
         model = self._model
@@ -102,14 +142,13 @@ class RerankEngine:
                 from fastembed.rerank.cross_encoder import TextCrossEncoder
 
                 self.cache_dir.mkdir(parents=True, exist_ok=True)
-                threads = max(4, min(8, (os.cpu_count() or 4)))
                 if any(self.cache_dir.iterdir()):
                     try:
                         self._model = TextCrossEncoder(
                             model_name=self.model_name,
                             cache_dir=str(self.cache_dir),
                             local_files_only=True,
-                            threads=threads,
+                            threads=self.threads,
                         )
                         return self._model
                     except Exception:
@@ -117,7 +156,7 @@ class RerankEngine:
                 self._model = TextCrossEncoder(
                     model_name=self.model_name,
                     cache_dir=str(self.cache_dir),
-                    threads=threads,
+                    threads=self.threads,
                 )
             return self._model
 
@@ -126,11 +165,71 @@ class RerankEngine:
     ) -> list[float]:
         if not passages:
             return []
-        model = self._ensure_loaded()
-        trimmed = [p[:max_chars] for p in passages]
-        with self._infer_lock:
-            scores = list(model.rerank(query, trimmed, batch_size=batch_size))
-        return [float(s) for s in scores]
+        if not self._queue_slots.acquire(blocking=False):
+            with self._stats_lock:
+                self._rejected += 1
+            raise RerankQueueFullError(f"Rerank queue full (max_queue={self.max_queue})")
+        try:
+            model = self._ensure_loaded()
+            trimmed = [p[:max_chars] for p in passages]
+            with self._stats_lock:
+                self._queued += 1
+            try:
+                acquired = self._infer_lock.acquire(timeout=self.queue_timeout)
+            finally:
+                with self._stats_lock:
+                    self._queued -= 1
+            if not acquired:
+                with self._stats_lock:
+                    self._timed_out += 1
+                raise RerankQueueTimeoutError(
+                    f"Rerank request timed out after {self.queue_timeout:.2f}s"
+                )
+            try:
+                with self._stats_lock:
+                    self._active += 1
+                try:
+                    scores = list(model.rerank(query, trimmed, batch_size=batch_size))
+                    result = [float(s) for s in scores]
+                finally:
+                    with self._stats_lock:
+                        self._active -= 1
+            finally:
+                self._infer_lock.release()
+            with self._stats_lock:
+                self._completed += 1
+            return result
+        finally:
+            self._queue_slots.release()
+
+    def queue_stats(self) -> dict[str, Any]:
+        with self._stats_lock:
+            return {
+                "threads": self.threads,
+                "max_queue": self.max_queue,
+                "queue_timeout": self.queue_timeout,
+                "active": self._active,
+                "queued": self._queued,
+                "completed": self._completed,
+                "rejected": self._rejected,
+                "timed_out": self._timed_out,
+            }
+
+    @staticmethod
+    def default_queue_stats() -> dict[str, Any]:
+        default_threads = (
+            RERANK_THREADS if RERANK_THREADS > 0 else max(4, min(8, (os.cpu_count() or 4)))
+        )
+        return {
+            "threads": default_threads,
+            "max_queue": RERANK_MAX_QUEUE,
+            "queue_timeout": RERANK_QUEUE_TIMEOUT,
+            "active": 0,
+            "queued": 0,
+            "completed": 0,
+            "rejected": 0,
+            "timed_out": 0,
+        }
 
 
 def _l2_normalize(mat: np.ndarray) -> np.ndarray:

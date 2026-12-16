@@ -138,10 +138,39 @@ For example, 96 searches with results out of 120 completed searches give an 80% 
 
 ---
 
+## Shared Local Daemon & Multi-Agent Scaling
+
+By default, `scripts/server.py` runs over `stdio` (one process per MCP client). When running multiple concurrent coding agents against the same `memory.db`, you can share a single warm ONNX daemon instead of duplicating ~0.9–1.2 GB of model RAM per session:
+
+- **Shared Streamable HTTP daemon**:
+  ```bash
+  python scripts/server.py --transport streamable-http --host 127.0.0.1 --port 0
+  ```
+  Binds to loopback only by default (non-loopback hosts require `--allow-non-loopback`, and `--no-auth` is refused on non-loopback hosts). Unless `LOCAL_MEMORY_DAEMON_TOKEN` is set, the daemon generates a random Bearer token and writes its connection metadata (`pid`, `port`, `url`, `token`, `db_path`) atomically to an owner-only (`0600`) state file at `<data_dir>/daemon_<instance>.json`. All endpoints (`/health`, `/internal/sync`, and `/mcp`) enforce constant-time Bearer token verification.
+- **Lightweight stdio proxy** (drop-in for stdio-only MCP clients):
+  ```bash
+  python scripts/server.py --transport proxy
+  # or set LOCAL_MEMORY_TRANSPORT=proxy
+  ```
+  Skips importing `numpy` and ML runtimes, auto-starts (or reuses) the shared daemon under an exclusive startup lock, and forwards JSON-RPC over stdio to the daemon's Streamable HTTP endpoint. Closing one proxy tears down only its MCP session and leaves the shared daemon warm for other agents (use `--idle-timeout <seconds>` or `LOCAL_MEMORY_DAEMON_IDLE_TIMEOUT` to auto-exit when idle).
+- **Daemon-assisted background sync**:
+  ```bash
+  python scripts/sync_local_agents.py --via-daemon
+  # or set LOCAL_MEMORY_SYNC_VIA_DAEMON=1
+  ```
+  Posts to the running daemon's `POST /internal/sync` so background sync reuses the daemon's already-warm `EmbeddingEngine`, and falls back silently to local in-process sync whenever the daemon is not running.
+- **Bounded rerank queue & thread tuning**:
+  - `LOCAL_MEMORY_RERANK_THREADS`: ONNX Cross-Encoder thread count (`0` = auto `min(8, max(4, cpu_count))`).
+  - `LOCAL_MEMORY_RERANK_MAX_QUEUE`: Maximum concurrent/waiting rerank requests (default `16`; overflow immediately falls back to Stage-1 hybrid order).
+  - `LOCAL_MEMORY_RERANK_QUEUE_TIMEOUT`: Max seconds a queued rerank waits for inference (default `30.0`). Live queue counters are reported by `get_memory_stats` and `GET /health`.
+  - `LOCAL_MEMORY_BLAS_THREADS` / `OPENBLAS_NUM_THREADS`: Cap NumPy/OpenBLAS worker threads when running many local processes side by side.
+
+---
+
 ## Resource Footprint
 
 - **Disk**: ~810 MB local ONNX models (bi-encoder + int8 Cross-Encoder, cached once, 100% offline forever) + SQLite DB (~2–3 MB per 100k chars of raw chat history).
-- **RAM**: Models load lazily on first semantic search. Use `get_memory_stats` for this server process's current working set and, on Windows, private committed memory.
+- **RAM**: Models load lazily on first semantic search (shared across all agents in daemon/proxy mode). Use `get_memory_stats` for the server process's current working set and, on Windows, private committed memory.
 - **Token cost for syncing**: **0 tokens** (native OS scheduler + local ONNX inference).
 
 ---

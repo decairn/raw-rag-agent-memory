@@ -26,6 +26,10 @@ else:
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from runtime_env import configure_blas_threads
+
+configure_blas_threads()
+
 from config import (
     DATA_DIR,
     DB_PATH,
@@ -1040,6 +1044,9 @@ def upsert_synced_conversation(
     }
 
 
+from collections.abc import Callable
+
+
 def sync_local_agents(
     db_path: Path = DB_PATH,
     platforms: str = DEFAULT_SYNC_PLATFORMS,
@@ -1049,6 +1056,7 @@ def sync_local_agents(
     antigravity_dir: Path | str | Sequence[Path | str] | None = None,
     claude_dir: Path | None = None,
     codex_dir: Path | None = None,
+    embedder_factory: Callable[[str], EmbeddingEngine] | None = None,
 ) -> dict[str, Any]:
     t0 = time.time()
     db_path = Path(db_path)
@@ -1145,8 +1153,12 @@ def sync_local_agents(
                     continue
 
                 if embedder is None:
-                    embedder = EmbeddingEngine(
-                        model_name=model_name, cache_dir=model_cache_dir
+                    embedder = (
+                        embedder_factory(model_name)
+                        if embedder_factory is not None
+                        else EmbeddingEngine(
+                            model_name=model_name, cache_dir=model_cache_dir
+                        )
                     )
 
                 prepared = _prepare_embeddings(conn, embedder, item, messages, artifacts, force)
@@ -1225,6 +1237,8 @@ def sync_local_agents(
 
 
 def main() -> None:
+    from config import INSTANCE_NAME, SYNC_VIA_DAEMON
+
     parser = argparse.ArgumentParser(
         description="Incrementally sync local Antigravity, Claude Code, and Codex conversations into memory.db."
     )
@@ -1237,11 +1251,29 @@ def main() -> None:
     )
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--quiet", action="store_true")
+    parser.add_argument(
+        "--via-daemon",
+        action="store_true",
+        default=SYNC_VIA_DAEMON,
+        help="Trigger sync through a running shared local-memory daemon when available, falling back to local sync.",
+    )
     args = parser.parse_args()
 
-    res = sync_local_agents(
-        db_path=args.db, platforms=args.platforms, force=args.force, quiet=args.quiet
-    )
+    res: dict[str, Any] | None = None
+    if args.via_daemon:
+        from daemon import try_sync_via_daemon
+
+        res = try_sync_via_daemon(
+            db_path=args.db,
+            data_dir=DATA_DIR,
+            instance=INSTANCE_NAME,
+            platforms=args.platforms,
+            force=args.force,
+        )
+    if res is None:
+        res = sync_local_agents(
+            db_path=args.db, platforms=args.platforms, force=args.force, quiet=args.quiet
+        )
     if not args.quiet or res.get("synced_count", 0) > 0 or res.get("skipped_errors", 0) > 0:
         err_suffix = f" errors={res['skipped_errors']}" if res.get("skipped_errors", 0) > 0 else ""
         print(
