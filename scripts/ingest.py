@@ -188,24 +188,35 @@ END;
 VECTOR_CACHE_SCHEMA_SQL = """
 INSERT OR IGNORE INTO meta(key, value) VALUES
     ('vector_generation', hex(randomblob(16))),
-    ('vector_filter_generation', hex(randomblob(16)));
+    ('vector_filter_generation', hex(randomblob(16))),
+    ('vector_rewrite_generation', hex(randomblob(16)));
 
-CREATE TRIGGER IF NOT EXISTS chunks_vector_insert AFTER INSERT ON chunks
+DROP TRIGGER IF EXISTS chunks_vector_insert;
+DROP TRIGGER IF EXISTS chunks_vector_delete;
+DROP TRIGGER IF EXISTS chunks_vector_update;
+DROP TRIGGER IF EXISTS chunks_vector_filter_update;
+
+CREATE TRIGGER chunks_vector_insert AFTER INSERT ON chunks
 WHEN new.embedding IS NOT NULL BEGIN
     UPDATE meta SET value = hex(randomblob(16)) WHERE key = 'vector_generation';
+    UPDATE meta SET value = hex(randomblob(16))
+    WHERE key = 'vector_rewrite_generation'
+      AND EXISTS (SELECT 1 FROM chunks WHERE id > new.id AND embedding IS NOT NULL);
 END;
 
-CREATE TRIGGER IF NOT EXISTS chunks_vector_delete AFTER DELETE ON chunks
+CREATE TRIGGER chunks_vector_delete AFTER DELETE ON chunks
 WHEN old.embedding IS NOT NULL BEGIN
-    UPDATE meta SET value = hex(randomblob(16)) WHERE key = 'vector_generation';
+    UPDATE meta SET value = hex(randomblob(16))
+    WHERE key IN ('vector_generation', 'vector_rewrite_generation');
 END;
 
-CREATE TRIGGER IF NOT EXISTS chunks_vector_update AFTER UPDATE ON chunks
+CREATE TRIGGER chunks_vector_update AFTER UPDATE ON chunks
 WHEN old.embedding IS NOT new.embedding OR (old.id != new.id AND new.embedding IS NOT NULL) BEGIN
-    UPDATE meta SET value = hex(randomblob(16)) WHERE key = 'vector_generation';
+    UPDATE meta SET value = hex(randomblob(16))
+    WHERE key IN ('vector_generation', 'vector_rewrite_generation');
 END;
 
-CREATE TRIGGER IF NOT EXISTS chunks_vector_filter_update
+CREATE TRIGGER chunks_vector_filter_update
 AFTER UPDATE OF source_type, conversation_uuid, created_at ON chunks
 WHEN new.embedding IS NOT NULL AND (
     old.source_type != new.source_type OR old.conversation_uuid != new.conversation_uuid

@@ -36,13 +36,90 @@ from text_utils import build_fts_query, chunk_text, tokenize_for_fts
 
 @dataclass(frozen=True)
 class VectorCache:
-    generations: tuple[str, str] | None
+    generations: tuple[str, str, str] | None
     model_name: str
     embedding_dim: int
     ids: np.ndarray
     matrix: np.ndarray
     id_to_row: dict[int, int]
-    filter_metadata: dict[int, tuple[str, str, str]]
+    source_codes: np.ndarray
+    source_vocab: dict[str, int]
+    conv_codes: np.ndarray
+    conv_vocab: dict[str, int]
+    created_at: np.ndarray
+    _matrix_buf: np.ndarray | None = None
+
+
+def _build_columnar_metadata(
+    rows: list[sqlite3.Row],
+    source_vocab: dict[str, int] | None = None,
+    conv_vocab: dict[str, int] | None = None,
+) -> tuple[np.ndarray, dict[str, int], np.ndarray, dict[str, int], np.ndarray]:
+    src_vocab = dict(source_vocab) if source_vocab is not None else {}
+    c_vocab = dict(conv_vocab) if conv_vocab is not None else {}
+    n = len(rows)
+    if n == 0:
+        return (
+            np.empty(0, dtype=np.int16),
+            src_vocab,
+            np.empty(0, dtype=np.int32),
+            c_vocab,
+            np.empty(0, dtype="S32"),
+        )
+
+    source_codes = np.empty(n, dtype=np.int16)
+    conv_codes = np.empty(n, dtype=np.int32)
+    created_bytes: list[bytes] = []
+    max_created_len = 32
+    for idx, row in enumerate(rows):
+        src = row["source_type"] or ""
+        s_code = src_vocab.get(src)
+        if s_code is None:
+            s_code = len(src_vocab)
+            src_vocab[src] = s_code
+        source_codes[idx] = s_code
+
+        conv = row["conversation_uuid"] or ""
+        c_code = c_vocab.get(conv)
+        if c_code is None:
+            c_code = len(c_vocab)
+            c_vocab[conv] = c_code
+        conv_codes[idx] = c_code
+
+        created_b = (row["created_at"] or "").encode("utf-8")
+        if len(created_b) > max_created_len:
+            max_created_len = len(created_b)
+        created_bytes.append(created_b)
+
+    created_at = np.array(created_bytes, dtype=f"S{max_created_len}")
+    return source_codes, src_vocab, conv_codes, c_vocab, created_at
+
+
+def _append_columnar_metadata(
+    cache: VectorCache,
+    new_rows: list[sqlite3.Row],
+) -> tuple[np.ndarray, dict[str, int], np.ndarray, dict[str, int], np.ndarray]:
+    new_src_codes, src_vocab, new_conv_codes, conv_vocab, new_created = _build_columnar_metadata(
+        new_rows,
+        source_vocab=cache.source_vocab,
+        conv_vocab=cache.conv_vocab,
+    )
+    source_codes = np.concatenate([cache.source_codes, new_src_codes])
+    conv_codes = np.concatenate([cache.conv_codes, new_conv_codes])
+    target_width = max(cache.created_at.dtype.itemsize, new_created.dtype.itemsize, 32)
+    target_dtype = f"S{target_width}"
+    old_created = (
+        cache.created_at
+        if cache.created_at.dtype.itemsize == target_width
+        else cache.created_at.astype(target_dtype)
+    )
+    appended_created = (
+        new_created
+        if new_created.dtype.itemsize == target_width
+        else new_created.astype(target_dtype)
+    )
+    created_at = np.concatenate([old_created, appended_created])
+    return source_codes, src_vocab, conv_codes, conv_vocab, created_at
 
 
 class MemoryStore:
@@ -102,12 +179,17 @@ class MemoryStore:
         return reranker
 
     @staticmethod
-    def _vector_generations(conn: sqlite3.Connection) -> tuple[str, str] | None:
+    def _vector_generations(conn: sqlite3.Connection) -> tuple[str, str, str] | None:
         generations = dict(conn.execute(
-            "SELECT key, value FROM meta WHERE key IN ('vector_generation', 'vector_filter_generation')"
+            "SELECT key, value FROM meta WHERE key IN "
+            "('vector_generation', 'vector_filter_generation', 'vector_rewrite_generation')"
         ))
-        if len(generations) == 2:
-            return generations["vector_generation"], generations["vector_filter_generation"]
+        if len(generations) == 3:
+            return (
+                generations["vector_generation"],
+                generations["vector_filter_generation"],
+                generations["vector_rewrite_generation"],
+            )
         return None
 
     def _ensure_vector_cache(self) -> VectorCache:
@@ -134,9 +216,13 @@ class MemoryStore:
                 model_name = meta.get("embedding_model") or DEFAULT_EMBED_MODEL
                 embedding_dim = int(meta.get("embedding_dim") or "0")
 
-                if (cache is not None and generations is not None
-                        and cache.generations == generations and cache.model_name == model_name
-                        and cache.embedding_dim == embedding_dim):
+                if (
+                    cache is not None
+                    and generations is not None
+                    and cache.generations == generations
+                    and cache.model_name == model_name
+                    and cache.embedding_dim == embedding_dim
+                ):
                     return cache
 
                 if (
@@ -144,31 +230,132 @@ class MemoryStore:
                     and cache.generations is not None
                     and generations is not None
                     and cache.generations[0] == generations[0]
+                    and cache.generations[2] == generations[2]
+                    and cache.model_name == model_name
+                    and cache.embedding_dim == embedding_dim
                 ):
-                    ids, matrix, id_to_row = cache.ids, cache.matrix, cache.id_to_row
                     metadata_rows = conn.execute(
                         """
                         SELECT id, source_type, conversation_uuid, created_at
-                        FROM chunks WHERE embedding IS NOT NULL
-                        """
-                    ).fetchall()
-                else:
-                    metadata_rows = conn.execute(
-                        """
-                        SELECT id, source_type, conversation_uuid, created_at, embedding
                         FROM chunks WHERE embedding IS NOT NULL ORDER BY id
                         """
                     ).fetchall()
-                    ids = np.array([row["id"] for row in metadata_rows], dtype=np.int64)
-                    vectors = [np.frombuffer(row["embedding"], dtype=np.float32) for row in metadata_rows]
-                    matrix = np.vstack(vectors) if vectors else np.zeros((0, 0), dtype=np.float32)
-                    id_to_row = {int(cid): index for index, cid in enumerate(ids)}
+                    source_codes, source_vocab, conv_codes, conv_vocab, created_at = (
+                        _build_columnar_metadata(metadata_rows)
+                    )
+                    cache = VectorCache(
+                        generations,
+                        model_name,
+                        embedding_dim,
+                        cache.ids,
+                        cache.matrix,
+                        cache.id_to_row,
+                        source_codes,
+                        source_vocab,
+                        conv_codes,
+                        conv_vocab,
+                        created_at,
+                        cache._matrix_buf,
+                    )
+                    self._vector_cache = cache
+                    return cache
 
-            metadata = {
-                row["id"]: (row["source_type"] or "", row["conversation_uuid"] or "", row["created_at"] or "")
-                for row in metadata_rows
-            }
-            cache = VectorCache(generations, model_name, embedding_dim, ids, matrix, id_to_row, metadata)
+                if (
+                    cache is not None
+                    and cache.generations is not None
+                    and generations is not None
+                    and cache.generations[2] == generations[2]
+                    and cache.generations[1] == generations[1]
+                    and cache.model_name == model_name
+                    and cache.embedding_dim == embedding_dim
+                    and len(cache.ids) > 0
+                    and cache.matrix.ndim == 2
+                    and cache.matrix.shape[1] > 0
+                ):
+                    new_rows = conn.execute(
+                        """
+                        SELECT id, source_type, conversation_uuid, created_at, embedding
+                        FROM chunks WHERE embedding IS NOT NULL AND id > ? ORDER BY id
+                        """,
+                        (int(cache.ids[-1]),),
+                    ).fetchall()
+                    dim = cache.matrix.shape[1]
+                    if new_rows:
+                        new_vectors = [
+                            np.frombuffer(row["embedding"], dtype=np.float32) for row in new_rows
+                        ]
+                        if all(vec.shape == (dim,) for vec in new_vectors):
+                            old_n = len(cache.ids)
+                            new_n = len(new_rows)
+                            total_n = old_n + new_n
+                            new_ids = np.array([row["id"] for row in new_rows], dtype=np.int64)
+                            ids = np.concatenate([cache.ids, new_ids])
+
+                            buf = cache._matrix_buf
+                            if buf is not None and total_n <= buf.shape[0] and buf.shape[1] == dim:
+                                for offset, vec in enumerate(new_vectors):
+                                    buf[old_n + offset] = vec
+                                matrix = buf[:total_n]
+                            else:
+                                new_cap = max(total_n + 64, int(total_n * 1.25))
+                                buf = np.empty((new_cap, dim), dtype=np.float32)
+                                buf[:old_n] = cache.matrix
+                                for offset, vec in enumerate(new_vectors):
+                                    buf[old_n + offset] = vec
+                                matrix = buf[:total_n]
+
+                            id_to_row = dict(cache.id_to_row)
+                            for offset, cid in enumerate(new_ids):
+                                id_to_row[int(cid)] = old_n + offset
+
+                            source_codes, source_vocab, conv_codes, conv_vocab, created_at = (
+                                _append_columnar_metadata(cache, new_rows)
+                            )
+                            cache = VectorCache(
+                                generations,
+                                model_name,
+                                embedding_dim,
+                                ids,
+                                matrix,
+                                id_to_row,
+                                source_codes,
+                                source_vocab,
+                                conv_codes,
+                                conv_vocab,
+                                created_at,
+                                buf,
+                            )
+                            self._vector_cache = cache
+                            return cache
+
+                metadata_rows = conn.execute(
+                    """
+                    SELECT id, source_type, conversation_uuid, created_at, embedding
+                    FROM chunks WHERE embedding IS NOT NULL ORDER BY id
+                    """
+                ).fetchall()
+                ids = np.array([row["id"] for row in metadata_rows], dtype=np.int64)
+                vectors = [np.frombuffer(row["embedding"], dtype=np.float32) for row in metadata_rows]
+                matrix = np.vstack(vectors) if vectors else np.zeros((0, 0), dtype=np.float32)
+                id_to_row = {int(cid): index for index, cid in enumerate(ids)}
+
+            source_codes, source_vocab, conv_codes, conv_vocab, created_at = (
+                _build_columnar_metadata(metadata_rows)
+            )
+            cache = VectorCache(
+                generations,
+                model_name,
+                embedding_dim,
+                ids,
+                matrix,
+                id_to_row,
+                source_codes,
+                source_vocab,
+                conv_codes,
+                conv_vocab,
+                created_at,
+                None,
+            )
             self._vector_cache = cache
             return cache
 
@@ -352,17 +539,6 @@ class MemoryStore:
             f"{date_to}T23:59:59Z" if date_to and len(date_to) == 10 else date_to
         )
 
-        def passes_filters(src_type: str, conv_uid: str, created_at: str) -> bool:
-            if conv_uuid_filter and conv_uid != conv_uuid_filter:
-                return False
-            if allowed_sources is not None and src_type not in allowed_sources:
-                return False
-            if date_from and created_at and created_at < date_from:
-                return False
-            if date_to_end and created_at and created_at > date_to_end:
-                return False
-            return True
-
         candidate_k = max(80, rerank_candidates * 2, top_k * 8)
 
         # 1. Keyword FTS5 leg
@@ -421,29 +597,61 @@ class MemoryStore:
             vector_cache = self._ensure_vector_cache()
             vec_ids, vec_mat = vector_cache.ids, vector_cache.matrix
             if vec_mat.shape[0] > 0:
-                q_vec = self._get_embedder(vector_cache.model_name).embed_query(query)
-                sims = vec_mat @ q_vec
-
-                if (
+                is_filtered = (
                     conv_uuid_filter is not None
                     or allowed_sources is not None
-                    or date_from is not None
-                    or date_to_end is not None
-                ):
-                    mask = np.fromiter(
-                        (
-                            passes_filters(*vector_cache.filter_metadata[int(cid)])
-                            for cid in vec_ids
-                        ),
-                        dtype=bool,
-                        count=len(vec_ids),
-                    )
-                    valid_idx = np.nonzero(mask)[0]
+                    or bool(date_from)
+                    or bool(date_to_end)
+                )
+                if is_filtered:
+                    c_code: int | None = None
+                    s_codes: list[int] | None = None
+                    empty_match = False
+                    if conv_uuid_filter is not None:
+                        c_code = vector_cache.conv_vocab.get(conv_uuid_filter)
+                        if c_code is None:
+                            empty_match = True
+                    if not empty_match and allowed_sources is not None:
+                        s_codes = [
+                            vector_cache.source_vocab[s]
+                            for s in allowed_sources
+                            if s in vector_cache.source_vocab
+                        ]
+                        if not s_codes:
+                            empty_match = True
+
+                    if empty_match:
+                        valid_idx = np.empty(0, dtype=np.intp)
+                    else:
+                        mask = np.ones(len(vec_ids), dtype=bool)
+                        if c_code is not None:
+                            mask &= vector_cache.conv_codes == c_code
+                        if s_codes is not None:
+                            if len(s_codes) == 1:
+                                mask &= vector_cache.source_codes == s_codes[0]
+                            else:
+                                mask &= np.isin(vector_cache.source_codes, s_codes)
+                        if date_from:
+                            mask &= (vector_cache.created_at == b"") | (
+                                vector_cache.created_at >= date_from.encode("utf-8")
+                            )
+                        if date_to_end:
+                            mask &= (vector_cache.created_at == b"") | (
+                                vector_cache.created_at <= date_to_end.encode("utf-8")
+                            )
+                        valid_idx = np.flatnonzero(mask)
                 else:
                     valid_idx = np.arange(len(vec_ids))
 
                 if len(valid_idx) > 0:
-                    sub_sims = sims[valid_idx]
+                    q_vec = self._get_embedder(vector_cache.model_name).embed_query(query)
+                    if not is_filtered:
+                        sub_sims = vec_mat @ q_vec
+                    elif len(valid_idx) * 8 < len(vec_ids):
+                        sub_sims = vec_mat[valid_idx] @ q_vec
+                    else:
+                        sub_sims = (vec_mat @ q_vec)[valid_idx]
+
                     k_take = min(candidate_k, len(valid_idx))
                     if k_take < len(valid_idx):
                         part = np.argpartition(sub_sims, -k_take)[-k_take:]
