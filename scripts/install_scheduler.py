@@ -12,6 +12,7 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
+from xml.sax.saxutils import escape as xml_escape
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -115,6 +116,13 @@ def install_macos_launchd(
     sync_script = SCRIPTS_DIR / "sync_local_agents.py"
     log_path = DATA_DIR / log_name
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    antigravity_dirs = os.environ.get("LOCAL_MEMORY_ANTIGRAVITY_DIRS", "").strip()
+    antigravity_env_xml = (
+        f"\n        <key>LOCAL_MEMORY_ANTIGRAVITY_DIRS</key>\n"
+        f"        <string>{xml_escape(antigravity_dirs)}</string>"
+        if antigravity_dirs
+        else ""
+    )
 
     plist_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -141,7 +149,7 @@ def install_macos_launchd(
         <key>LOCAL_MEMORY_INSTANCE</key>
         <string>{slug}</string>
         <key>HF_HUB_OFFLINE</key>
-        <string>1</string>
+        <string>1</string>{antigravity_env_xml}
     </dict>
     <key>StartInterval</key>
     <integer>{interval}</integer>
@@ -199,12 +207,20 @@ def install_linux_cron(
         # Cron processes percent signs before passing the command to the shell.
         return shlex.quote(text).replace("%", r"\%")
 
+    antigravity_dirs = os.environ.get("LOCAL_MEMORY_ANTIGRAVITY_DIRS", "").strip()
+    antigravity_env_cron = (
+        f"LOCAL_MEMORY_ANTIGRAVITY_DIRS={cron_quote(antigravity_dirs)} "
+        if antigravity_dirs
+        else ""
+    )
+
     line = (
         f"*/{mins} * * * * HF_HUB_OFFLINE=1 "
         f"LOCAL_MEMORY_HOME={cron_quote(MEMORY_HOME)} "
         f"LOCAL_MEMORY_DB_PATH={cron_quote(DB_PATH)} "
         f"LOCAL_MEMORY_MODEL_CACHE={cron_quote(MODEL_CACHE_DIR)} "
         f"LOCAL_MEMORY_INSTANCE={cron_quote(slug)} "
+        f"{antigravity_env_cron}"
         f"{cron_quote(python_bin)} {cron_quote(sync_script)} --platforms {cron_quote(platforms)} "
         f"--quiet >> {cron_quote(log_path)} 2>&1 {marker}"
     )

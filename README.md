@@ -53,11 +53,14 @@ Recent 2026 controlled evaluations show that heavy "agentic memory" systems (LLM
 └───────────────────────────────▲─────────────────────────────────────────┘
                                 │ Every 15 min (0 LLM tokens, offline)
 ┌───────────────────────────────┴─────────────────────────────────────────┐
-│  OS BACKGROUND SYNC (macOS LaunchAgent / Linux cron)                    │
-│  • Auto-detects Antigravity (primary), Claude Code, and Codex           │
+│  OS BACKGROUND SYNC (macOS LaunchAgent / Linux cron / Windows Task)     │
+│  • Auto-detects Antigravity (classic + Orca agy-sessions), Claude Code, │
+│    and Codex (override roots via LOCAL_MEMORY_ANTIGRAVITY_DIRS)         │
 │  • Incremental mtime+size skip (<10 ms no-op when nothing changed)      │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
+
+By default, local Antigravity sync scans both `~/.gemini/antigravity` and Orca-hosted `agy-sessions/*/brain` directories (`%APPDATA%\orca\agy-sessions` on Windows, `~/Library/Application Support/orca/agy-sessions` on macOS, and `$XDG_CONFIG_HOME/orca/agy-sessions` or `~/.config/orca/agy-sessions` on Linux). Set `LOCAL_MEMORY_ANTIGRAVITY_DIRS` (delimited by `;` on Windows or `:` on POSIX) to override those defaults with any combination of standard Antigravity roots, direct `brain/` directories, or session container directories.
 
 ---
 

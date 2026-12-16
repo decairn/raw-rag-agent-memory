@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -59,6 +60,33 @@ INSTANCE_NAME = os.environ.get("LOCAL_MEMORY_INSTANCE", "default").strip() or "d
 DEFAULT_SYNC_PLATFORMS = (
     os.environ.get("LOCAL_MEMORY_SYNC_PLATFORMS", "auto").strip() or "auto"
 )
+
+
+def parse_antigravity_dirs(raw: str | None = None) -> tuple[Path, ...]:
+    """Parse OS path-separator-delimited Antigravity root directories."""
+    value = os.environ.get("LOCAL_MEMORY_ANTIGRAVITY_DIRS", "") if raw is None else raw
+    roots: list[Path] = []
+    for part in value.split(os.pathsep):
+        cleaned = part.strip()
+        if cleaned:
+            roots.append(Path(cleaned).expanduser())
+    return tuple(roots)
+
+
+def default_orca_antigravity_sessions_dir() -> Path:
+    """Return the platform-specific Orca-hosted Antigravity sessions container directory."""
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA", "").strip()
+        base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+        return base / "orca" / "agy-sessions"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "orca" / "agy-sessions"
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg) if xdg else Path.home() / ".config"
+    return base / "orca" / "agy-sessions"
+
+
+ANTIGRAVITY_DIRS: tuple[Path, ...] = parse_antigravity_dirs()
 
 # Indexing length caps: 0 means unlimited (index full message/artifact with zero silent cutoff)
 MAX_MSG_INDEX_CHARS = int(os.environ.get("LOCAL_MEMORY_MAX_MSG_INDEX_CHARS", "0"))

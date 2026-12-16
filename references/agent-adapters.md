@@ -13,7 +13,7 @@ can adapt paths and schemas cleanly to its own runtime.
 | **Rule Size Caution** | Hard cap 24,000 bytes (warn at 21,000 B) | Keep concise (~8–16 KB) | Keep concise (~8–16 KB) |
 | **Global MCP Config** | `~/.gemini/config/mcp_config.json` | `~/.claude.json` (or `.mcp.json` per repo) | `~/.codex/config.toml` |
 | **Global Skill Install Dir** | `~/.gemini/config/skills/raw-rag-agent-memory/` | `~/.claude/skills/raw-rag-agent-memory/` | `~/.agents/skills/raw-rag-agent-memory/` |
-| **Local Transcript Location** | `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript_full.jsonl` (+ `conversation_summaries.db`) | `~/.claude/projects/*/*.jsonl` | `~/.codex/sessions/**/*.jsonl` |
+| **Local Transcript Location** | `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript_full.jsonl` + Orca `agy-sessions/*/brain/...` (+ `conversation_summaries.db`; override via `LOCAL_MEMORY_ANTIGRAVITY_DIRS`) | `~/.claude/projects/*/*.jsonl` | `~/.codex/sessions/**/*.jsonl` |
 
 ---
 
@@ -81,9 +81,22 @@ HF_HUB_OFFLINE = "1"
 present agents into the same SQLite database, prefixing conversation names so
 provenance is always clear:
 
-- `[AGY:<workspace>] <title>` — Antigravity conversations (skips nested subagents where `nesting_depth > 0` or `parent_conversation_id` is set).
+- `[AGY:<workspace>] <title>` — Antigravity conversations (skips nested subagents where `nesting_depth > 0`, `parent_conversation_id`, or `agent_name` is set). By default, scans both `~/.gemini/antigravity` and Orca-hosted Antigravity sessions (`agy-sessions/*/brain`):
+  - Windows: `%APPDATA%\orca\agy-sessions` (fallback `~\AppData\Roaming\orca\agy-sessions`)
+  - macOS: `~/Library/Application Support/orca/agy-sessions`
+  - Linux: `$XDG_CONFIG_HOME/orca/agy-sessions` (fallback `~/.config/orca/agy-sessions`)
 - `[CC:<project>] <title>` — Claude Code JSONL sessions under `~/.claude/projects/`.
 - `[CDX:<cwd>] <title>` — Codex JSONL sessions under `~/.codex/sessions/`.
+
+To override the default Antigravity roots, set `LOCAL_MEMORY_ANTIGRAVITY_DIRS` to an
+OS path-separator-delimited list (`;` on Windows, `:` on macOS/Linux). Each entry may
+be a standard Antigravity root containing `brain/`, a direct `brain/` directory
+(sibling `conversation_summaries.db` is still loaded), or a session container directory
+holding `<session>/brain/` subdirectories. When set, `LOCAL_MEMORY_ANTIGRAVITY_DIRS`
+replaces the defaults rather than merging with them, and `install_scheduler.py`
+forwards it to LaunchAgent, cron, and Windows Task Scheduler (also set it in your MCP
+server `env` block if you want on-demand `sync_local_conversations` calls to use the
+same roots).
 
 Pass `--platforms antigravity`, `--platforms claude-code`, `--platforms codex`,
 or comma-separated combinations (e.g. `--platforms antigravity,codex`) if you
