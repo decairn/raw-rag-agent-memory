@@ -808,6 +808,17 @@ def _spawn_detached_daemon(
     return proc, int(proc.pid)
 
 
+def _daemon_python(server_script: Path) -> str:
+    """Keep proxy dependencies separate from an optional managed GPU runtime."""
+    root = server_script.resolve().parent
+    disabled = os.getenv("LOCAL_MEMORY_USE_GPU", "").strip().lower() in {"0", "off", "no", "false"}
+    if Path(sys.prefix) == root / ".venv" and not disabled:
+        gpu = root / ".venv-gpu" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        if gpu.is_file() and (root / ".venv-gpu" / ".ready").is_file():
+            return str(gpu)
+    return sys.executable
+
+
 def ensure_daemon_running(
     *,
     server_script: Path,
@@ -867,7 +878,7 @@ def ensure_daemon_running(
             pass
 
         cmd = [
-            sys.executable,
+            _daemon_python(server_script),
             str(Path(server_script).resolve()),
             "--transport",
             "streamable-http",

@@ -29,6 +29,25 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 from ingest import build_database
 from search import MemoryStore
 
+
+def test_proxy_gpu_environment_is_local_and_optional(tmp_path, monkeypatch):
+    import daemon
+
+    script = tmp_path / "server.py"
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / ".venv"))
+    monkeypatch.delenv("LOCAL_MEMORY_USE_GPU", raising=False)
+    assert daemon._daemon_python(script) == sys.executable
+    gpu = tmp_path / ".venv-gpu" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    gpu.parent.mkdir(parents=True)
+    gpu.touch()
+    assert daemon._daemon_python(script) == sys.executable
+    (tmp_path / ".venv-gpu" / ".ready").touch()
+    assert daemon._daemon_python(script) == str(gpu)
+    assert daemon._daemon_python(tmp_path / "other" / "server.py") == sys.executable
+    monkeypatch.setenv("LOCAL_MEMORY_USE_GPU", "off")
+    assert daemon._daemon_python(script) == sys.executable
+
+
 EXPECTED_TOOLS = {
     "search_memory",
     "list_conversations",

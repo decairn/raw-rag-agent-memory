@@ -54,6 +54,7 @@ def test_completed_hit_miss_and_error_count_once(isolated_server, monkeypatch):
         server.search_memory("error")
 
     stats = json.loads(server.get_memory_stats())
+    assert set(stats["inference"]) == {"embedder", "reranker"}
     usage = stats["usage"]
     assert (usage["searches_total"], usage["searches_with_results"], usage["searches_without_results"]) == (2, 1, 1)
     assert usage["last_retrieval_at"] is not None
