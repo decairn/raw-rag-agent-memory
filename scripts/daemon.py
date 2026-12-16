@@ -8,7 +8,9 @@ quickly with minimal memory footprint.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
+import ctypes
 import errno
 import functools
 import hmac
@@ -675,6 +677,137 @@ def _reuse_healthy_daemon(
     return None
 
 
+_WINDOWS_WMI_LAUNCH_PS = """
+$ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$req = [Console]::In.ReadToEnd() | ConvertFrom-Json
+$si = New-CimInstance -ClassName Win32_ProcessStartup -Property @{
+    ShowWindow = [uint16]0
+    CreateFlags = [uint32]0x00000200
+    EnvironmentVariables = [string[]]$req.env
+} -ClientOnly
+$res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+    CommandLine = [string]$req.cmdline
+    CurrentDirectory = [string]$req.cwd
+    ProcessStartupInformation = $si
+}
+@{ return_value = [int]$res.ReturnValue; pid = [int]$res.ProcessId } | ConvertTo-Json -Compress
+""".strip()
+
+
+def _build_windows_wmi_env_list(env: dict[str, str]) -> list[str]:
+    """Serialize *env* into valid Windows ``KEY=VALUE`` pairs for WMI process creation."""
+    return [f"{key}={value}" for key, value in env.items() if key and "=" not in key]
+
+
+def _windows_pid_alive(pid: int) -> bool:
+    """Return True if Windows process *pid* is still active."""
+    if sys.platform != "win32" or pid <= 0:
+        return False
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    STILL_ACTIVE = 259
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        return False
+    try:
+        exit_code = ctypes.c_ulong()
+        if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            return exit_code.value == STILL_ACTIVE
+        return False
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _terminate_windows_pid(pid: int) -> None:
+    """Best-effort terminate a detached Windows process by PID."""
+    if sys.platform != "win32" or pid <= 0:
+        return
+    PROCESS_TERMINATE = 0x0001
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, int(pid))
+    if handle:
+        try:
+            kernel32.TerminateProcess(handle, 1)
+        finally:
+            kernel32.CloseHandle(handle)
+
+
+def _spawn_windows_detached_wmi(
+    cmd: list[str],
+    child_env: dict[str, str],
+    cwd: Path,
+) -> int | None:
+    """Spawn *cmd* via WMI ``Win32_Process.Create`` outside the caller's Job Object."""
+    system_root = os.environ.get("SystemRoot", r"C:\Windows")
+    powershell = Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    if not powershell.is_file():
+        return None
+    encoded_ps = base64.b64encode(_WINDOWS_WMI_LAUNCH_PS.encode("utf-16-le")).decode("ascii")
+    payload = json.dumps(
+        {
+            "cmdline": subprocess.list2cmdline(cmd),
+            "cwd": str(cwd),
+            "env": _build_windows_wmi_env_list(child_env),
+        },
+        ensure_ascii=False,
+    )
+    try:
+        result = subprocess.run(
+            [str(powershell), "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded_ps],
+            input=payload,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if result.returncode != 0:
+            return None
+        data = json.loads((result.stdout or "").strip())
+        if int(data.get("return_value", -1)) == 0 and int(data.get("pid", 0)) > 0:
+            return int(data["pid"])
+    except (OSError, subprocess.SubprocessError, ValueError, json.JSONDecodeError):
+        return None
+    return None
+
+
+def _spawn_detached_daemon(
+    cmd: list[str],
+    child_env: dict[str, str],
+    cwd: Path,
+) -> tuple[subprocess.Popen[Any] | None, int]:
+    """Start the background daemon detached from the caller session and Job Object."""
+    cwd_path = Path(cwd).resolve()
+    cwd_str = str(cwd_path)
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "env": child_env,
+        "cwd": cwd_str,
+        "close_fds": True,
+    }
+    if sys.platform == "win32":
+        wmi_pid = _spawn_windows_detached_wmi(cmd, child_env, cwd_path)
+        if wmi_pid:
+            return None, wmi_pid
+        base_flags = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+        breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+        try:
+            proc = subprocess.Popen(cmd, creationflags=base_flags | breakaway, **popen_kwargs)
+        except PermissionError:
+            proc = subprocess.Popen(cmd, creationflags=base_flags, **popen_kwargs)
+        return proc, int(proc.pid)
+
+    proc = subprocess.Popen(cmd, start_new_session=True, **popen_kwargs)
+    return proc, int(proc.pid)
+
+
 def ensure_daemon_running(
     *,
     server_script: Path,
@@ -766,31 +899,20 @@ def ensure_daemon_running(
         if extra_env:
             child_env.update(extra_env)
 
-        popen_kwargs: dict[str, Any] = {
-            "stdin": subprocess.DEVNULL,
-            "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
-            "env": child_env,
-            "close_fds": True,
-        }
-        if sys.platform == "win32":
-            base_flags = (
-                subprocess.CREATE_NEW_PROCESS_GROUP
-                | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            )
-            breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
-            try:
-                proc = subprocess.Popen(cmd, creationflags=base_flags | breakaway, **popen_kwargs)
-            except PermissionError:
-                proc = subprocess.Popen(cmd, creationflags=base_flags, **popen_kwargs)
-        else:
-            proc = subprocess.Popen(cmd, start_new_session=True, **popen_kwargs)
+        proc, spawned_pid = _spawn_detached_daemon(
+            cmd,
+            child_env,
+            cwd=Path(server_script).resolve().parent,
+        )
         deadline = time.monotonic() + max(1.0, float(startup_timeout))
         while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                raise RuntimeError(
-                    f"Shared local-memory daemon exited prematurely with code {proc.returncode}"
-                )
+            if proc is not None:
+                if proc.poll() is not None:
+                    raise RuntimeError(
+                        f"Shared local-memory daemon exited prematurely with code {proc.returncode}"
+                    )
+            elif spawned_pid > 0 and not _windows_pid_alive(spawned_pid):
+                raise RuntimeError("Shared local-memory daemon exited prematurely during startup")
             state = read_state_file(state_path)
             if state and int(state.get("pid") or 0) > 0:
                 s_host = str(state.get("host") or validated_host)
@@ -816,14 +938,17 @@ def ensure_daemon_running(
                     }
             time.sleep(0.05)
 
-        try:
-            proc.terminate()
-            proc.wait(timeout=3)
-        except Exception:
+        if proc is not None:
             try:
-                proc.kill()
+                proc.terminate()
+                proc.wait(timeout=3)
             except Exception:
-                pass
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        elif spawned_pid > 0:
+            _terminate_windows_pid(spawned_pid)
         raise TimeoutError(
             f"Timed out after {startup_timeout:.1f}s waiting for local-memory daemon to become healthy"
         )

@@ -920,3 +920,119 @@ def test_try_sync_via_daemon_skips_stale_candidate_for_healthy_fallback(tmp_path
     finally:
         _terminate_proc(proc)
         _cleanup_state_daemon(second_state)
+
+
+def test_spawn_detached_daemon_helpers_and_wmi_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import daemon
+
+    env_list = daemon._build_windows_wmi_env_list(
+        {"=C:": "C:\\temp", "": "skip", "A": "1", "B": "x=y"}
+    )
+    assert sorted(env_list) == ["A=1", "B=x=y"]
+
+    monkeypatch.setattr(daemon.sys, "platform", "win32")
+
+    captured_wmi: dict[str, Any] = {}
+
+    def fake_wmi(cmd: list[str], child_env: dict[str, str], cwd: Path) -> int | None:
+        captured_wmi["cmd"] = cmd
+        captured_wmi["env"] = child_env
+        captured_wmi["cwd"] = cwd
+        return 42424
+
+    monkeypatch.setattr(daemon, "_spawn_windows_detached_wmi", fake_wmi)
+    proc, pid = daemon._spawn_detached_daemon(["py", "server.py"], {"A": "1"}, cwd=tmp_path)
+    assert proc is None
+    assert pid == 42424
+    assert captured_wmi["cwd"] == tmp_path.resolve()
+
+    captured_popen: dict[str, Any] = {}
+
+    class FakeProc:
+        pid = 51515
+
+    def fake_popen(cmd: list[str], **kwargs: Any) -> FakeProc:
+        captured_popen["cmd"] = cmd
+        captured_popen["kwargs"] = kwargs
+        return FakeProc()
+
+    monkeypatch.setattr(daemon, "_spawn_windows_detached_wmi", lambda cmd, child_env, cwd: None)
+    monkeypatch.setattr(daemon.subprocess, "Popen", fake_popen)
+    proc2, pid2 = daemon._spawn_detached_daemon(["py", "server.py"], {"A": "1"}, cwd=tmp_path)
+    assert isinstance(proc2, FakeProc)
+    assert pid2 == 51515
+    assert captured_popen["kwargs"]["cwd"] == str(tmp_path.resolve())
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object detachment test")
+def test_windows_auto_started_daemon_survives_stdio_client_job_close(tmp_path: Path) -> None:
+    import daemon
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    db_path = tmp_path / "memory.db"
+    build_database(db_path=db_path, init_empty=True, skip_embeddings=True)
+    env = _base_isolated_env(tmp_path, db_path, instance="winjob")
+    env["LOCAL_MEMORY_TRANSPORT"] = "proxy"
+    state_file = tmp_path / "data" / "daemon_winjob.json"
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=[
+            str(SCRIPTS_DIR / "server.py"),
+            "--transport",
+            "proxy",
+            "--idle-timeout",
+            "30",
+            "--state-file",
+            str(state_file),
+        ],
+        env=env,
+    )
+
+    recorded: dict[str, Any] = {}
+
+    async def _exercise() -> None:
+        async with stdio_client(params) as (r1, w1):
+            async with ClientSession(r1, w1) as s1:
+                await s1.initialize()
+                stats1 = await s1.call_tool("get_memory_stats", {})
+                payload1 = json.loads(stats1.content[0].text)
+                assert payload1["instance"] == "winjob"
+                state1 = json.loads(state_file.read_text(encoding="utf-8"))
+                recorded["daemon_pid"] = int(state1["pid"])
+                health1 = daemon.check_daemon_health(
+                    state1["host"],
+                    int(state1["port"]),
+                    token=state1.get("token", ""),
+                    expected_db_path=db_path,
+                )
+                assert health1 is not None and health1["status"] == "ok"
+
+        # Client 1's stdio_client has exited and closed its KILL_ON_JOB_CLOSE Job Object.
+        await anyio.sleep(0.5)
+        state_mid = json.loads(state_file.read_text(encoding="utf-8"))
+        health_mid = daemon.check_daemon_health(
+            state_mid["host"],
+            int(state_mid["port"]),
+            token=state_mid.get("token", ""),
+            expected_db_path=db_path,
+        )
+        assert health_mid is not None and health_mid["status"] == "ok"
+        assert int(health_mid["pid"]) == recorded["daemon_pid"]
+
+        async with stdio_client(params) as (r2, w2):
+            async with ClientSession(r2, w2) as s2:
+                await s2.initialize()
+                stats2 = await s2.call_tool("get_memory_stats", {})
+                payload2 = json.loads(stats2.content[0].text)
+                assert payload2["instance"] == "winjob"
+                state2 = json.loads(state_file.read_text(encoding="utf-8"))
+                assert int(state2["pid"]) == recorded["daemon_pid"]
+
+    try:
+        anyio.run(_exercise)
+    finally:
+        _cleanup_state_daemon(state_file)
+
